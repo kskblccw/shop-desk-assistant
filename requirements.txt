@@ -1,0 +1,17 @@
+# 后端 / AI 服务依赖（Python 3.11+）
+fastapi==0.162.0
+uvicorn[standard]==0.54.0
+sqlalchemy[asyncio]==2.1.6
+aiosqlite==0.21.0
+pydantic==2.14.2
+pydantic-settings==2.16.2
+python-multipart==0.0.20
+httpx==0.28.1
+numpy==2.5.4
+python-docx==1.2.0
+pypdf==6.4.0
+langgraph==1.2.19
+cryptography==51.0.0
+
+# 微信 UI 自动化进程额外依赖见 vendor/wechat_bot/requirements.txt
+# rapidocr 等 OCR 依赖需要 Python 3.11/3.12，建议单独虚拟环境运行 worker

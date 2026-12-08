@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-worker/
+
+# 运行时数据（数据库、日志、知识库文件、投递目录）
+data/
+*.log
+
+# PowerShell 重定向误产生的空文件
+$null
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+
+# 本地密钥与微信配置（模板 wechat_config.example.json 会保留）
+.env
+vendor/wechat_bot/wechat_config_dev.json
+vendor/wechat_bot/wechat_convo_map.json
+vendor/wechat_bot/wechat_send_stats.json
+vendor/wechat_bot/wechat_bot_dev.pid
+vendor/wechat_bot/models/
