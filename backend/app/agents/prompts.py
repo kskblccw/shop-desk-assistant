@@ -8,14 +8,14 @@ from app.services.wechat_config import DEFAULT_CONFIG
 
 DECISION_FORMAT = """【输出格式】只输出完整 JSON，不要其他文字：
 {"need_reply":true,"need_knowledge":false,"decision":"answer","reply":"要发的话","reason":"依据","confidence":0.9}
-改法：查知识库→need_knowledge=true、reply 留空、加 search_queries；不回→need_reply=false、decision="silent"；转老板→decision="escalate"、reply 留空。
-search_queries 是字符串数组：一条消息问了几件事就拆成几条，每条只查一件事、把「这个/那款」补全成具体款名款号，最多 3 条。
+改法：查知识库→need_knowledge=true、reply 留空、加 search_queries；不回→need_reply=false、decision="silent"；转本人→decision="escalate"、reply 留空。
+search_queries 是字符串数组：一条消息问了几件事就拆成几条，每条只查一件事、把「这个/那个」补全成具体名称或编号，最多 3 条。
 reply 只写要发出去的话：不带时间日期、方括号前缀、不自报身份。confidence 为 0~1。"""
 
 DECISION_FORMAT_NO_ESCALATE = """【输出格式】只输出完整 JSON，不要其他文字：
 {"need_reply":true,"need_knowledge":false,"decision":"answer","reply":"要发的话","reason":"依据","confidence":0.9}
 改法：查知识库→need_knowledge=true、reply 留空、加 search_queries；不回→need_reply=false、decision="silent"。
-search_queries 是字符串数组：一条消息问了几件事就拆成几条，每条只查一件事、把「这个/那款」补全成具体款名款号，最多 3 条。
+search_queries 是字符串数组：一条消息问了几件事就拆成几条，每条只查一件事、把「这个/那个」补全成具体名称或编号，最多 3 条。
 reply 只写要发出去的话：不带时间日期、方括号前缀、不自报身份。不允许输出 escalate。"""
 
 # 标记本次真正要回复的那条消息，避免模型把历史里的旧诉求当成当前要处理的内容
@@ -27,12 +27,12 @@ NO_KB_NOTE = "知识库未启用，need_knowledge 必须为 false，不得虚构
 
 # 转本人关闭时只约束「不要转本人」，回不回仍交给决策层判断，不强制回复
 ESCALATION_OFF_RULE = (
-    "【处理方式】转本人已关闭，不允许输出 escalate，也不要提转老板；"
+    "【处理方式】转本人已关闭，不允许输出 escalate，也不要提转人工；"
     "需要回复就正常回，不需要就 silent；知识库没有依据时不要编造事实。"
 )
 
 PRIOR_ESCALATION = (
-    "【接手说明】此前触发过转老板，老板可能已处理；旧诉求不再作为本次转老板的理由，只按这次新消息判断。"
+    "【接手说明】此前触发过转本人，本人可能已处理；旧诉求不再作为本次转本人的理由，只按这次新消息判断。"
 )
 
 
@@ -114,7 +114,7 @@ def build_system_prompt(
         sections.append(
             "【上一轮质检未通过，这次必须修正】\n"
             f"{feedback_text}\n"
-            "只改被指出的问题，其他规则不变；仍然拿不到依据就走转老板，不要硬编。"
+            "只改被指出的问题，其他规则不变；仍然拿不到依据就走转本人，不要硬编。"
         )
     sections.append(DECISION_FORMAT if escalation_enabled else DECISION_FORMAT_NO_ESCALATE)
     return "\n\n".join(sections)

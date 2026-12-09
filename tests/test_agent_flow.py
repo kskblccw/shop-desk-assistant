@@ -463,7 +463,7 @@ def test_rrf_multi_query_keeps_hits_from_every_query():
 
 def test_format_context_splits_budget_fairly():
     """三条命中共用字数预算：平分预算，且不在半句中间截断。"""
-    sentence = "这款卫衣现货有黑色和白色可以混批。"
+    sentence = "这款商品现货有黑色和白色可以拆分下单。"
     content = sentence * 60
 
     def hit(chunk_id: int) -> Hit:
