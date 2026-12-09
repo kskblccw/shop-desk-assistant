@@ -69,6 +69,9 @@ async def trigger(
         status="sent" if ok else "failed",
         detail=detail,
     )
+    if not ok:
+        # 拉黑已经生效：通知必须尽量送达，否则客户被静默了本人却不知道
+        notifier.schedule_retry(escalation.id)
     await db.refresh(escalation)
     log.info(
         "escalation_created contact=%s trigger=%s notify=%s blacklisted=True",

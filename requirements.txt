@@ -11,6 +11,7 @@ numpy==2.5.4
 python-docx==1.2.0
 pypdf==6.4.0
 langgraph==1.2.19
+langsmith==0.16.4
 cryptography==51.0.0
 
 # 微信 UI 自动化进程额外依赖见 vendor/wechat_bot/requirements.txt

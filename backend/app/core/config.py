@@ -27,10 +27,21 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8787
 
+    # 控制台访问口令：留空时首次启动自动生成并写入 data/access_token.txt
+    access_token: str = ""
+
     data_dir: str = ""
     database_url: str = ""
     wechat_config_path: str = ""
     worker_heartbeat_timeout: int = 60
+
+    # ── LangSmith 追踪（可选，默认关闭；开启后对话内容会上传到云端）─────
+    langsmith_enabled: bool = False
+    langsmith_api_key: str = ""
+    langsmith_project: str = "shop-desk-assistant"
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
+    # 是否把好友昵称写进 trace metadata；默认关闭，只传隐藏占位
+    langsmith_include_contact: bool = False
 
     # LLM（留空时回落到微信配置 openai_api）
     llm_api_base: str = ""
@@ -38,6 +49,9 @@ class Settings(BaseSettings):
     llm_model: str = ""
     llm_temperature: float = 0.7
     llm_timeout_seconds: float = 45.0
+    # 整条回复链的总预算（含重试、质检、重写）。超过后不再发起新的模型调用，
+    # 保证后端一定在 worker 的 ATTENDANT_TIMEOUT 之前返回结果。
+    agent_budget_seconds: float = 75.0
     history_window: int = 20
 
     # ── 会话记忆压缩 ────────────────────────────────────────────────────────
@@ -45,8 +59,6 @@ class Settings(BaseSettings):
     # 一次至少压缩 memory_compress_batch 条，避免每来一条消息就调用一次模型。
     memory_compress_batch: int = 10
     memory_summary_max_chars: int = 500
-
-    escalate_min_confidence: float = 0.55
 
     embedding_provider: str = "openai"  # openai | dashscope
     embedding_api_base: str = ""
@@ -73,12 +85,16 @@ class Settings(BaseSettings):
     # ── worker 脚本控制 ──────────────────────────────────────────────────────
     worker_python: str = r"D:\pycharm\condavenv\wechat_bot\python.exe"
     worker_script: str = "worker/main.py"
+    # worker 等后端回复的超时；必须大于 agent_budget_seconds
+    worker_timeout_seconds: int = 95
 
     # ── 数据清理 ────────────────────────────────────────────────────────────
     maintenance_interval_minutes: int = 360
     clawbot_file_retention_days: int = 7
     retrieval_log_retention_days: int = 30
     ingest_event_retention_days: int = 90
+    # 聊天记录保留期：只删超期且不在长期记忆里的原文，0 表示永久保留
+    message_retention_days: int = 180
 
     # ── clawbot（iLink Bot API）──────────────────────────────────────────────
     clawbot_enabled: bool = True

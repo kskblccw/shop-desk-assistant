@@ -10,7 +10,6 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import uvicorn  # noqa: E402
-
 from app.core.config import get_settings  # noqa: E402
 
 if __name__ == "__main__":

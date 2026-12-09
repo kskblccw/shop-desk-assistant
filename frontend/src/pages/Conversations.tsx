@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { toast } from "../components/toast";
-import { Badge, Card, Empty, SectionTitle, Spinner } from "../components/ui";
-import { IconChat, IconSend, IconUser } from "../components/icons";
-import type { Conversation, ConversationMemory, Message } from "../types";
+import { Card, Empty, SectionTitle, Spinner } from "../components/ui";
+import { IconChat, IconUser } from "../components/icons";
+import type { Conversation, ConversationEpisode, ConversationMemory, Message } from "../types";
 import { formatTime } from "../utils";
 
 export default function Conversations() {
@@ -11,6 +11,10 @@ export default function Conversations() {
   const [selected, setSelected] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [memory, setMemory] = useState<ConversationMemory | null>(null);
+  const [episodes, setEpisodes] = useState<ConversationEpisode[]>([]);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -29,16 +33,55 @@ export default function Conversations() {
   const openDetail = async (conversation: Conversation) => {
     setSelected(conversation);
     setMemory(null);
+    setEpisodes([]);
+    setEditing(false);
     setDetailLoading(true);
     try {
       const data = await api.messages(conversation.id);
       setMessages(data.messages);
       setMemory(data.memory);
+      setEpisodes(data.episodes || []);
       setSelected(data.conversation);
     } catch (error) {
       toast((error as Error).message, "err");
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const startEdit = () => {
+    setDraft(memory?.summary || "");
+    setEditing(true);
+  };
+
+  const saveMemory = async () => {
+    if (!selected) return;
+    setSaving(true);
+    try {
+      const result = await api.updateMemory(selected.id, draft);
+      setMemory((current) => ({
+        summary: result.summary,
+        updated_at: result.updated_at,
+        compressed_count: current?.compressed_count || 0,
+        until_message_id: current?.until_message_id || 0,
+      }));
+      setEditing(false);
+      toast("长期记忆已更新", "ok");
+    } catch (error) {
+      toast((error as Error).message, "err");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeEpisode = async (episodeId: number) => {
+    if (!selected) return;
+    try {
+      await api.deleteEpisode(selected.id, episodeId);
+      setEpisodes((current) => current.filter((item) => item.id !== episodeId));
+      toast("已删除该条事件记忆", "ok");
+    } catch (error) {
+      toast((error as Error).message, "err");
     }
   };
 
@@ -146,14 +189,77 @@ export default function Conversations() {
               </button>
             </div>
 
-            {memory?.summary ? (
-              <div className="border-b border-slate-100 bg-slate-50/60 px-5 py-3">
+            <div className="border-b border-slate-100 bg-slate-50/60 px-5 py-3">
+              <div className="flex items-center justify-between gap-2">
                 <p className="text-[11px] font-medium text-slate-500">
-                  长期记忆 · 更新于 {formatTime(memory.updated_at)} · 已压缩 {memory.compressed_count} 条
+                  长期记忆 · 更新于 {formatTime(memory?.updated_at)} · 已压缩{" "}
+                  {memory?.compressed_count || 0} 条
                 </p>
+                {editing ? (
+                  <div className="flex shrink-0 gap-2">
+                    <button
+                      className="btn-ghost px-2 py-1 text-[11px]"
+                      onClick={() => setEditing(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      className="btn-primary px-2 py-1 text-[11px]"
+                      disabled={saving}
+                      onClick={saveMemory}
+                    >
+                      {saving ? "保存中…" : "保存"}
+                    </button>
+                  </div>
+                ) : (
+                  <button className="btn-ghost shrink-0 px-2 py-1 text-[11px]" onClick={startEdit}>
+                    编辑
+                  </button>
+                )}
+              </div>
+              {editing ? (
+                <textarea
+                  className="input mt-2 min-h-[90px] resize-y text-xs leading-relaxed"
+                  value={draft}
+                  placeholder="称呼、偏好、已定下的价格/起批/账期等稳定事实"
+                  onChange={(event) => setDraft(event.target.value)}
+                />
+              ) : (
                 <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-slate-600">
-                  {memory.summary}
+                  {memory?.summary || "（暂无长期记忆，聊满 20 条后自动生成，也可以直接编辑）"}
                 </p>
+              )}
+            </div>
+
+            {episodes.length > 0 ? (
+              <div className="max-h-[26vh] overflow-y-auto border-b border-slate-100 px-5 py-3">
+                <p className="mb-1.5 text-[11px] font-medium text-slate-500">
+                  事件记忆（{episodes.length} 条，相关时才注入上下文）
+                </p>
+                <div className="space-y-1.5">
+                  {episodes.map((episode) => (
+                    <div
+                      key={episode.id}
+                      className="flex items-start gap-2 rounded-lg bg-slate-50 px-2.5 py-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[11px] leading-relaxed text-slate-600">
+                          {episode.content}
+                        </p>
+                        <p className="mt-1 text-[10px] text-slate-400">
+                          {formatTime(episode.created_at)}
+                          {episode.indexed ? "" : " · 无向量，不会被检索到"}
+                        </p>
+                      </div>
+                      <button
+                        className="shrink-0 text-[11px] text-rose-500 hover:underline"
+                        onClick={() => removeEpisode(episode.id)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             ) : null}
 

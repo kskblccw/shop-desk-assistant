@@ -136,11 +136,11 @@ DEFAULT_PROMPTS = {
 class WeChatBotGUI(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("微信AI自动回复")
+        self.title("微信助手控制台")
         self.geometry("980x720")
         self.minsize(920, 640)
         
-        ico_file = os.path.join(WORKSPACE_DIR, "wechat_sky_blue_unread_ai_v4.ico")
+        ico_file = os.path.join(WORKSPACE_DIR, "app_icon.ico")
         if os.path.exists(ico_file):
             try:
                 self.iconbitmap(ico_file)
@@ -182,8 +182,8 @@ class WeChatBotGUI(tk.Tk):
             "ai_engine": "openai_api",
             "openai_api": {
                 "api_key": "",
-                "api_base": "https://api.xiaomimimo.com/v1",
-                "model": "mimo-v2.6-flash",
+                "api_base": "https://api.deepseek.com",
+                "model": "deepseek-chat",
                 "temperature": 0.7
             },
             "system_prompt": DEFAULT_PROMPTS["🌟 真人日常 (默认)"],
@@ -821,11 +821,11 @@ class WeChatBotGUI(tk.Tk):
         c = self.config_data
         oa = c.get("openai_api", {})
         self.ent_api_base.delete(0, tk.END)
-        self.ent_api_base.insert(0, oa.get("api_base") or "https://api.xiaomimimo.com/v1")
+        self.ent_api_base.insert(0, oa.get("api_base") or "https://api.deepseek.com")
         self.ent_api_key.delete(0, tk.END)
         self.ent_api_key.insert(0, oa.get("api_key") or "")
         self.ent_model.delete(0, tk.END)
-        self.ent_model.insert(0, oa.get("model") or "mimo-v2.6-flash")
+        self.ent_model.insert(0, oa.get("model") or "deepseek-chat")
 
         self.var_prefix.set(c.get("include_prefix", False))
         self.ent_prefix.delete(0, tk.END)
@@ -1078,8 +1078,8 @@ class WeChatBotGUI(tk.Tk):
         self.save_ui_to_config(show_msg=False)
         oa = self.config_data.get("openai_api") or {}
         api_key = (oa.get("api_key") or "").strip()
-        api_base = (oa.get("api_base") or "https://api.xiaomimimo.com/v1").strip().rstrip("/")
-        model = oa.get("model") or "mimo-v2.6-flash"
+        api_base = (oa.get("api_base") or "https://api.deepseek.com").strip().rstrip("/")
+        model = oa.get("model") or "deepseek-chat"
 
         if not api_key:
             self.txt_test_out.delete("1.0", tk.END)
@@ -1183,8 +1183,7 @@ class WeChatBotGUI(tk.Tk):
 
             # 1. 严格排除所有形态的 GUI 控制中心 (GUI 绝对豁免，优先判定)
             gui_keywords = [
-                "gui", "控制中心", "wechat_bot_gui",
-                "微信ai自动回复", "微信ai回复(开发版)", "微信ai回复（开发版）", "微信ai回复-开发版"
+                "gui", "控制中心", "wechat_bot_gui", "微信助手控制台"
             ]
             if any(k in name or k in cmd_str for k in gui_keywords):
                 return False
@@ -1193,10 +1192,10 @@ class WeChatBotGUI(tk.Tk):
             if "稳定版" in cmd_str or "wechat_ai_bot_stable" in cmd_str:
                 return False
 
-            # 3. 精准命中开发版后台守护核心 (源码模式与打包模式)
+            # 3. 精准命中后台守护核心 (源码模式与打包模式)
             if "wechat_ai_bot_dev" in name or "wechat_ai_bot_dev.py" in cmd_str:
                 return True
-            if "wechat_ai_bot" in name and "微信ai回复_开发版" in cmd_str:
+            if "wechat_ai_bot" in name and "微信助手控制台" in cmd_str:
                 return True
         except Exception:
             pass
@@ -1367,21 +1366,17 @@ class WeChatBotGUI(tk.Tk):
     def create_desktop_shortcut(self):
         try:
             desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-            shortcut_path = os.path.join(desktop, "微信AI自动回复_开发版.lnk")
-            exe_path = os.path.join(WORKSPACE_DIR, "微信AI自动回复.exe")
+            shortcut_path = os.path.join(desktop, "微信助手控制台.lnk")
+            exe_path = os.path.join(WORKSPACE_DIR, "微信助手控制台.exe")
             if not os.path.exists(exe_path):
-                exe_path = os.path.join(WORKSPACE_DIR, "微信AI回复(开发版).exe")
-            if not os.path.exists(exe_path):
-                exe_path = os.path.join(WORKSPACE_DIR, "微信AI控制中心.exe")
+                exe_path = os.path.join(WORKSPACE_DIR, "微信助手.exe")
             
             gui_script = os.path.join(WORKSPACE_DIR, "wechat_bot_gui_dev.py")
-            ico_path = os.path.join(WORKSPACE_DIR, "wechat_sky_blue_unread_ai_v4.ico")
+            ico_path = os.path.join(WORKSPACE_DIR, "app_icon.ico")
             if not os.path.exists(ico_path):
-                ico_path = os.path.join(WORKSPACE_DIR, "wechat_sky_blue_v2.ico")
+                ico_path = os.path.join(WORKSPACE_DIR, "app_icon_alt.ico")
             if not os.path.exists(ico_path):
-                ico_path = os.path.join(WORKSPACE_DIR, "wechat_sky_blue_ai_v3.ico")
-            if not os.path.exists(ico_path):
-                ico_path = os.path.join(WORKSPACE_DIR, "wechat_blue.ico")
+                ico_path = os.path.join(WORKSPACE_DIR, "app_icon_simple.ico")
 
             if os.path.exists(exe_path):
                 target = exe_path
@@ -1400,7 +1395,7 @@ class WeChatBotGUI(tk.Tk):
                           f'oShortcut.Arguments = {json.dumps(args)}\n' \
                           f'oShortcut.WorkingDirectory = "{WORKSPACE_DIR}"\n' \
                           f'oShortcut.IconLocation = "{icon}"\n' \
-                          f'oShortcut.Description = "微信AI自动回复"\n' \
+                          f'oShortcut.Description = "微信助手控制台"\n' \
                           f'oShortcut.Save\n'
             
             tmp_vbs = os.path.join(tempfile.gettempdir(), "_tmp_sc.vbs")

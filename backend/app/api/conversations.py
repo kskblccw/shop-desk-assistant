@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import repositories as repo
 from app.db.session import get_db
-from app.schemas import AutoReplyIn
+from app.schemas import AutoReplyIn, MemoryUpdateIn
 from app.services import accounts
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
@@ -32,6 +32,7 @@ async def list_messages(
     if conversation is None:
         raise HTTPException(status_code=404, detail="会话不存在")
     memory = await repo.get_conversation_memory(db, conversation_id)
+    episodes = await repo.list_conversation_episodes(db, conversation_id, limit=50)
     return {
         "conversation": {
             "id": conversation.id,
@@ -44,8 +45,59 @@ async def list_messages(
             "compressed_count": memory.compressed_count if memory else 0,
             "until_message_id": memory.until_message_id if memory else 0,
         },
+        "episodes": [
+            {
+                "id": row.id,
+                "content": row.content,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "indexed": bool(row.embedding),
+            }
+            for row in episodes
+        ],
         "messages": await repo.list_messages(db, conversation_id, limit=limit),
     }
+
+
+@router.put("/{conversation_id}/memory")
+async def update_memory(
+    conversation_id: str,
+    payload: MemoryUpdateIn,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """人工修正常驻记忆：改完下一轮回复立即生效。"""
+    account = await accounts.active_account(db)
+    conversation = await repo.get_conversation(db, conversation_id, account_id=account.id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    summary = (payload.summary or "").strip()
+    memory = await repo.set_memory_summary(
+        db,
+        conversation_id=conversation.id,
+        account_id=account.id,
+        summary=summary,
+    )
+    return {
+        "ok": True,
+        "summary": memory.summary,
+        "updated_at": memory.updated_at.isoformat() if memory.updated_at else None,
+    }
+
+
+@router.delete("/{conversation_id}/episodes/{episode_id}")
+async def delete_episode(
+    conversation_id: str, episode_id: int, db: AsyncSession = Depends(get_db)
+) -> dict:
+    """删除单条事件记忆，避免错误往事反复被检索注入。"""
+    account = await accounts.active_account(db)
+    conversation = await repo.get_conversation(db, conversation_id, account_id=account.id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    deleted = await repo.delete_episode(
+        db, conversation_id=conversation.id, episode_id=episode_id
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="事件记忆不存在")
+    return {"ok": True}
 
 
 @router.patch("/{conversation_id}")

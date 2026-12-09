@@ -3,6 +3,8 @@ __pycache__/
 *.py[cod]
 .venv/
 .venv-worker/
+.pytest_cache/
+.ruff_cache/
 
 # 运行时数据（数据库、日志、知识库文件、投递目录）
 data/

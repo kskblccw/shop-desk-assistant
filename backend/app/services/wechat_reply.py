@@ -5,19 +5,19 @@ worker（vendor 的微信自动化层）只负责收发，所有「回不回、�
 
 from __future__ import annotations
 
+import time
 from datetime import timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents import context as agent_context
-from app.agents.guard import ACK_TTL_SECONDS, message_fingerprint
 from app.agents.graph import get_graph
+from app.agents.guard import ACK_TTL_SECONDS, message_fingerprint
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db import repositories as repo
 from app.db.models import utcnow
 from app.services import account_config
-from app.services import escalation as escalation_service
 from app.services import memory as memory_service
 
 log = get_logger("wechat_reply")
@@ -64,6 +64,39 @@ def _dedup_incoming(text: str, rows: list) -> tuple[str, str]:
     return clean, ""
 
 
+async def load_history(db: AsyncSession, conversation) -> tuple[list, list, str]:
+    """该会话未压缩的原文行、给模型的历史消息、常驻记忆；线上与预演共用。"""
+    memory_row = await repo.get_conversation_memory(db, conversation.id)
+    memory_until = memory_row.until_message_id if memory_row else 0
+    memory_summary = (memory_row.summary or "").strip() if memory_row else ""
+    # 多取一些，过滤掉已经压缩进长期记忆的部分；真正给模型的条数由 decide_node 再截到 history_window
+    history_limit = max(2, get_settings().history_window) + 10
+    history_rows = [
+        row
+        for row in await repo.recent_messages(db, conversation.id, history_limit)
+        if row.id > memory_until
+    ]
+    history = [
+        {"role": row.role, "content": row.content, "at": row.created_at}
+        for row in history_rows
+        if row.role in ("user", "assistant") and row.content
+    ]
+    return history_rows, history, memory_summary
+
+
+async def load_recall_context(
+    db: AsyncSession, conversation, text: str, history: list
+) -> tuple[str, bool]:
+    """相关往事与「是否转过本人」；线上与预演共用。"""
+    # 事件记忆用「最近几条对话 + 当前消息」检索：「上次说的那个价」只看当前消息检索不到
+    episode_context = " ".join(str(item.get("content") or "") for item in history[-3:])
+    episodes = await memory_service.retrieve_episodes(
+        db, conversation.id, text or "", context=episode_context
+    )
+    prior_escalation = await repo.has_escalation(db, conversation.id)
+    return episodes, prior_escalation
+
+
 async def handle_incoming(
     db: AsyncSession,
     *,
@@ -79,7 +112,6 @@ async def handle_incoming(
         return {"action": "silent", "reason": "缺少好友标识"}
 
     cfg = await account_config.load_config(db, account_id)
-    escalation_enabled = bool(cfg.get("escalation_enabled", True))
     conversation = await repo.get_or_create_conversation(
         db, contact, account_id=account_id
     )
@@ -110,24 +142,7 @@ async def handle_incoming(
             {"action": "silent", "reason": "重复消息（已处理过）", "duplicate": True}
         )
 
-    memory_row = await repo.get_conversation_memory(db, conversation.id)
-    memory_until = memory_row.until_message_id if memory_row else 0
-    memory_summary = (memory_row.summary or "").strip() if memory_row else ""
-    # 转过本人后即使已被移出黑名单，旧聊天记录里的诉求也不该再触发转本人
-    prior_escalation = await repo.has_escalation(db, conversation.id)
-
-    # 多取一些，过滤掉已经压缩进长期记忆的部分；真正给模型的条数由 decide_node 再截到 history_window
-    history_limit = max(2, get_settings().history_window) + 10
-    history_rows = [
-        row
-        for row in await repo.recent_messages(db, conversation.id, history_limit)
-        if row.id > memory_until
-    ]
-    history = [
-        {"role": row.role, "content": row.content, "at": row.created_at}
-        for row in history_rows
-        if row.role in ("user", "assistant") and row.content
-    ]
+    history_rows, history, memory_summary = await load_history(db, conversation)
 
     if not images:
         text, dedup_note = _dedup_incoming(text, history_rows)
@@ -143,8 +158,7 @@ async def handle_incoming(
         "images": images,
         "confidence": 0.0,
     }
-    # 事件记忆按当前消息检索，只有相关的往事才进上下文
-    episodes = await memory_service.retrieve_episodes(db, conversation.id, text or "")
+    episodes, prior_escalation = await load_recall_context(db, conversation, text or "", history)
     try:
         token = agent_context.set_context(
             {
@@ -158,48 +172,38 @@ async def handle_incoming(
                 "prior_escalation": prior_escalation,
                 "trigger_type": trigger_type,
                 "fingerprint": fingerprint,
+                # 质检节点用它判断剩余预算，避免整条链路超过 worker 的 40 秒超时
+                "started_at": time.monotonic(),
             }
         )
         try:
-            result = await get_graph().ainvoke(state)
+            settings = get_settings()
+            result = await get_graph().ainvoke(
+                state,
+                config={
+                    "run_name": "wechat_reply",
+                    "tags": ["wechat", trigger_type],
+                    "metadata": {
+                        "account_id": account_id,
+                        "contact": contact if settings.langsmith_include_contact else "（已隐藏）",
+                        "trigger": trigger_type,
+                        "fingerprint": fingerprint[:8],
+                    },
+                },
+            )
         finally:
             agent_context.reset_context(token)
-    except Exception as exc:  # noqa: BLE001 - 编排异常时按「答不了」处理，绝不硬编造
+    except Exception as exc:  # noqa: BLE001 - 编排异常时保持沉默，不拿编造内容回复客户
         log.exception("agent_invoke_failed contact=%s", contact)
-        if escalation_enabled:
-            await escalation_service.trigger(
-                db,
-                account_id=account_id,
-                conversation=conversation,
-                question=text or "[图片消息]",
-                reason=f"回复流程异常：{exc}",
-                trigger_type="error",
-                confidence=0.0,
-            )
-            note = "[未自动回复] 回复流程异常，已加入黑名单并通知本人。"
-        else:
-            note = "[未自动回复] 回复流程异常（转本人功能已关闭，未通知本人）。"
-        await repo.add_message(
-            db,
-            conversation,
-            role="user",
-            content=text or "",
-            image_count=len(images),
+        # 流程异常属于系统故障：不拉黑、不通知，也不落库、不登记回执
+        return done({"action": "silent", "reason": f"处理异常：{exc}", "retryable": True})
+
+    if result.get("system_failure"):
+        # 模型调用失败或输出无法解析：同系统故障处理，等模型恢复后由下一条消息重新触发
+        log.warning(
+            "incoming_system_failure contact=%s reason=%s", contact, result.get("reason")
         )
-        await repo.add_message(
-            db,
-            conversation,
-            role="system",
-            content=note,
-            decision="escalate",
-        )
-        await record("escalate" if escalation_enabled else "silent")
-        return done(
-            {
-                "action": "silent",
-                "reason": "处理异常，已转本人" if escalation_enabled else "处理异常",
-            }
-        )
+        return done({"action": "silent", "reason": result.get("reason") or "模型调用失败", "retryable": True})
 
     if result.get("duplicate"):
         await record("duplicate")

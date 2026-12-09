@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
-from sqlalchemy import insert, inspect, text
+from sqlalchemy import event, insert, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
@@ -12,6 +12,9 @@ from app.db.models import Account, Base, new_id, utcnow
 
 _engine = None
 _factory: async_sessionmaker[AsyncSession] | None = None
+
+# 手写迁移的版本号（PRAGMA user_version），后续结构变更递增并在 _migrate 里分流
+SCHEMA_VERSION = 2
 
 # 需要按微信账号隔离的表
 SCOPED_TABLES = (
@@ -24,12 +27,24 @@ SCOPED_TABLES = (
 DEFAULT_ACCOUNT_NAME = "默认微信"
 
 
+def _sqlite_pragmas(dbapi_conn, _record) -> None:
+    """SQLite 并发调优：WAL 让读写不互斥，busy_timeout 避免瞬时锁直接报错。"""
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+    finally:
+        cursor.close()
+
+
 def engine():
     global _engine, _factory
     if _engine is None:
         settings = get_settings()
         settings.data_path.mkdir(parents=True, exist_ok=True)
         _engine = create_async_engine(settings.db_url, echo=False, future=True)
+        event.listen(_engine.sync_engine, "connect", _sqlite_pragmas)
         _factory = async_sessionmaker(_engine, expire_on_commit=False, class_=AsyncSession)
     return _engine
 
@@ -113,6 +128,9 @@ async def _migrate(conn) -> None:
                 text(f'UPDATE {table} SET account_id = :aid WHERE account_id IS NULL OR account_id = \'\''),
                 {"aid": account_id},
             )
+
+    # 记录结构版本，后续变更可以按版本分流（PRAGMA 不支持绑定参数）
+    await conn.execute(text(f"PRAGMA user_version = {SCHEMA_VERSION}"))
 
 
 async def init_db() -> None:

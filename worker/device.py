@@ -1,6 +1,6 @@
 """设备层：唯一直接接触 vendor/wechat_bot 的地方。
 
-vendor 的 wechat_ai_bot_dev.py 是原版微信 UI 自动化（截图 / OCR / 点击 / 发送），
+vendor 的 wechat_ai_bot_dev.py 是微信 UI 自动化（截图 / OCR / 点击 / 发送），
 一行不改。这里只把它包成一组稳定原语，上层循环与后端决策都不再直接碰 vendor。
 """
 
@@ -14,7 +14,7 @@ VENDOR_DIR = ROOT_DIR / "vendor" / "wechat_bot"
 
 
 def load_bot():
-    """导入 vendor 原版微信自动化模块（导入时会初始化 OCR 与界面常量）。"""
+    """导入 vendor 微信自动化模块（导入时会初始化 OCR 与界面常量）。"""
     if str(VENDOR_DIR) not in sys.path:
         sys.path.insert(0, str(VENDOR_DIR))
     import wechat_ai_bot_dev

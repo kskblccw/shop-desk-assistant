@@ -9,7 +9,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.db import repositories as repo
 from app.rag import embeddings
-from app.services import account_config, accounts, clawbot, llm, watcher, wechat_config, worker_control
+from app.services import (
+    account_config,
+    accounts,
+    clawbot,
+    llm,
+    watcher,
+    wechat_config,
+    worker_control,
+)
 
 
 def _parse_ts(value: str) -> datetime | None:
@@ -68,6 +76,27 @@ async def snapshot(db: AsyncSession) -> dict:
                 "detail": str(clawbot_state.get("last_error") or "请重新扫码登录"),
             }
         )
+    if int(embeddings.health().get("consecutive_failures") or 0) >= 3:
+        alerts.append(
+            {
+                "level": "warning",
+                "code": "embedding_failing",
+                "title": "向量服务连续调用失败",
+                "detail": str(
+                    embeddings.health().get("last_error") or "检索已退回纯关键词匹配，请检查向量模型配置"
+                ),
+            }
+        )
+    notify_failed = await repo.list_escalations_notify_failed(db, account_id=account.id)
+    if notify_failed:
+        alerts.append(
+            {
+                "level": "error",
+                "code": "escalation_notify_failed",
+                "title": f"有 {len(notify_failed)} 位客户转给你但通知没发出去",
+                "detail": "这些客户已被静默，请到「转本人」页面手动重发通知或直接回复",
+            }
+        )
     if not cfg.get("whitelist_mode", True):
         alerts.append(
             {
@@ -112,6 +141,8 @@ async def snapshot(db: AsyncSession) -> dict:
             "configured": embeddings.is_configured(),
             "provider": settings.embedding_provider,
             "model": settings.embedding_model,
+            "consecutive_failures": int(embeddings.health().get("consecutive_failures") or 0),
+            "last_error": str(embeddings.health().get("last_error") or ""),
         },
         "clawbot": clawbot_state,
         "knowledge": kb,

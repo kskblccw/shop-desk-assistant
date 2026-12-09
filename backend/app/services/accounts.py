@@ -11,12 +11,14 @@ from app.db import repositories as repo
 from app.db.models import (
     Account,
     Conversation,
+    ConversationEpisode,
     ConversationMemory,
     Escalation,
     IngestEvent,
     KbChunk,
     KbDocument,
     Message,
+    MessageAck,
     RetrievalLog,
 )
 from app.db.session import DEFAULT_ACCOUNT_NAME
@@ -104,6 +106,9 @@ async def delete_account(db: AsyncSession, account_id: str) -> bool:
 
     conversation_ids = select(Conversation.id).where(Conversation.account_id == account_id)
     document_ids = select(KbDocument.id).where(KbDocument.account_id == account_id)
+    # SQLite 默认不开启外键级联，带 account_id 的从表要显式删除，否则留下孤儿数据
+    await db.execute(delete(ConversationEpisode).where(ConversationEpisode.account_id == account_id))
+    await db.execute(delete(MessageAck).where(MessageAck.account_id == account_id))
     await db.execute(delete(ConversationMemory).where(ConversationMemory.account_id == account_id))
     await db.execute(delete(Message).where(Message.conversation_id.in_(conversation_ids)))
     await db.execute(delete(Escalation).where(Escalation.account_id == account_id))

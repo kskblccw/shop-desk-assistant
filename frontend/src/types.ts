@@ -139,6 +139,13 @@ export type ConversationMemory = {
   until_message_id: number;
 };
 
+export type ConversationEpisode = {
+  id: number;
+  content: string;
+  created_at: string | null;
+  indexed: boolean;
+};
+
 export type Escalation = {
   id: string;
   conversation_id: string;

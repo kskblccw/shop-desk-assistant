@@ -96,11 +96,13 @@ async def scan_once(*, trigger: str = "watch", baseline_missing: bool = True) ->
                 if cached and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
                     continue
 
+                # 读文件与哈希是同步 IO，放进线程里跑，避免卡住后端的其它请求
                 try:
-                    raw = path.read_bytes()
+                    raw = await asyncio.to_thread(path.read_bytes)
                 except OSError:
                     continue
-                digest = hashlib.sha256(raw).hexdigest()
+                digest = await asyncio.to_thread(hashlib.sha256, raw)
+                digest = digest.hexdigest()
                 _file_cache[f"{account.id}:{path}"] = (stat.st_mtime, stat.st_size, digest)
 
                 seen = await db.scalar(

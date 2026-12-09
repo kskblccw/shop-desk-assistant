@@ -1,0 +1,30 @@
+[project]
+name = "shop-desk-assistant"
+version = "1.0.0"
+description = "Retail shop customer service assistant with a local knowledge base and web console"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["vendor", ".venv", "node_modules", "frontend", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC"]
+ignore = [
+    "E501",    # 长行由 formatter 处理，中文注释不强求折行
+    "B008",    # FastAPI 的 Depends() 默认值写法
+    "SIM105",  # 少量 try/except/pass 是有意的降级
+    "ASYNC109" # ilink 的 timeout 是 HTTP 业务参数，不是 asyncio 超时上下文
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["backend"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]

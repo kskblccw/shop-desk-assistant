@@ -29,7 +29,6 @@ export default function Settings() {
   const [temperature, setTemperature] = useState(0.7);
   const [whitelistMode, setWhitelistMode] = useState(true);
   const [escalationEnabled, setEscalationEnabled] = useState(true);
-  const [escalateMinConfidence, setEscalateMinConfidence] = useState(0.55);
   const [whitelistText, setWhitelistText] = useState("");
   const [blacklistText, setBlacklistText] = useState("");
   const [delayMin, setDelayMin] = useState(0);
@@ -45,6 +44,7 @@ export default function Settings() {
   const [escalationPrompt, setEscalationPrompt] = useState("");
   const [scenePrompt, setScenePrompt] = useState("");
   const [retrievalPrompt, setRetrievalPrompt] = useState("");
+  const [evalPrompt, setEvalPrompt] = useState("");
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [prefix, setPrefix] = useState("");
   const [includePrefix, setIncludePrefix] = useState(false);
@@ -58,7 +58,6 @@ export default function Settings() {
     setTemperature(Number(openai.temperature ?? 0.7));
     setWhitelistMode(Boolean(config.whitelist_mode));
     setEscalationEnabled(Boolean(config.escalation_enabled ?? true));
-    setEscalateMinConfidence(Number(config.escalate_min_confidence ?? 0.55));
     setWhitelistText((config.whitelist || []).join("\n"));
     setBlacklistText((config.blacklist || []).join("\n"));
     const delay = config.reply_delay_seconds;
@@ -81,6 +80,7 @@ export default function Settings() {
     setEscalationPrompt(String(config.escalation_prompt || ""));
     setScenePrompt(String(config.scene_prompt || ""));
     setRetrievalPrompt(String(config.retrieval_prompt || ""));
+    setEvalPrompt(String(config.eval_prompt || ""));
     setPrefix(String(config.reply_prefix || ""));
     setIncludePrefix(Boolean(config.include_prefix));
     const map = config.friend_personas || {};
@@ -123,7 +123,6 @@ export default function Settings() {
         },
         whitelist_mode: whitelistMode,
         escalation_enabled: escalationEnabled,
-        escalate_min_confidence: Number(escalateMinConfidence),
         whitelist: whitelistText
           .split("\n")
           .map((item) => item.trim())
@@ -147,6 +146,7 @@ export default function Settings() {
         escalation_prompt: escalationPrompt,
         scene_prompt: scenePrompt,
         retrieval_prompt: retrievalPrompt,
+        eval_prompt: evalPrompt,
         friend_personas: personaMap,
         reply_prefix: prefix,
         include_prefix: includePrefix,
@@ -312,24 +312,6 @@ export default function Settings() {
                   </label>
                 ))}
               </div>
-              {escalationEnabled ? (
-                <div>
-                  <label className="label">转本人置信度阈值（0~1，把握低于它就转本人）</label>
-                  <input
-                    type="number"
-                    step={0.05}
-                    min={0}
-                    max={1}
-                    className="input"
-                    value={escalateMinConfidence}
-                    onChange={(e) => setEscalateMinConfidence(Number(e.target.value))}
-                  />
-                  <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                    模型自评把握低于此值时，不自己回，改为通知本人并拉黑该好友。调高更保守（更多转本人），
-                    调低更敢自己答；默认 0.55，填 0 表示只要模型给出回复就发。
-                  </p>
-                </div>
-              ) : null}
               {kbEnabled ? (
                 <div>
                   <label className="label">知识库相似度阈值（余弦，0 表示不过滤）</label>
@@ -454,6 +436,22 @@ export default function Settings() {
 
           <Card className="card-pad xl:col-span-2">
             <SectionTitle
+              title="质检提示词"
+              desc="每条回复发出前由另一个节点按这套规则检查，不合格会带着反馈重写一次，第二次仍不合格则转本人"
+            />
+            <textarea
+              className="input min-h-[220px] resize-y leading-relaxed"
+              value={evalPrompt}
+              onChange={(e) => setEvalPrompt(e.target.value)}
+            />
+            <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
+              质检节点只看「客户这条消息 + 候选回复 + 本次检索到的知识片段」，不继承身份提示词。
+              必须要求模型只输出 JSON（passed / score / issues / suggestion），否则质检结果无法解析会被放行。
+            </p>
+          </Card>
+
+          <Card className="card-pad xl:col-span-2">
+            <SectionTitle
               title="好友专属人设"
               desc="按微信备注名匹配，未命中时使用「默认」"
               action={
@@ -552,7 +550,6 @@ export default function Settings() {
                 ["数据目录", runtime?.data_dir],
                 ["微信配置", runtime?.wechat_config || configPath],
                 ["历史窗口", `${runtime?.history_window ?? 10} 条`],
-                ["转本人阈值", `置信度 < ${runtime?.escalate_min_confidence ?? 0.55}`],
                 ["召回 TopK", `${runtime?.rag_top_k ?? 4} 段`],
                 ["黑名单人数", `${(runtime?.blacklist || []).length} 人`],
                 ["worker 解释器", runtime?.worker?.python],

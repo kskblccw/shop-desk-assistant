@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import datetime
@@ -13,6 +14,9 @@ from app.core.logging import get_logger
 from app.services import wechat_config
 
 log = get_logger("llm")
+
+# 限流与网关抖动：退避一次再试，避免整条回复链直接判失败
+_RETRY_STATUS = {429, 500, 502, 503, 504}
 
 _HEALTH = {"consecutive_failures": 0, "last_error": "", "last_success_at": ""}
 
@@ -94,19 +98,31 @@ async def chat_completion(
     timeout = settings.llm_timeout_seconds
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(url, headers=headers, json=payload)
-            if response.status_code == 400 and response_format:
-                # 部分服务不支持 response_format，去掉后重试一次
-                payload.pop("response_format", None)
+        data = None
+        for attempt in range(2):
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.post(url, headers=headers, json=payload)
-            response.raise_for_status()
-            data = response.json()
+                if response.status_code == 400 and response_format:
+                    # 部分服务不支持 response_format，去掉后重试一次
+                    payload.pop("response_format", None)
+                    response = await client.post(url, headers=headers, json=payload)
+                if response.status_code in _RETRY_STATUS and attempt == 0:
+                    log.warning("llm_retry status=%s", response.status_code)
+                    await asyncio.sleep(1.5)
+                    continue
+                response.raise_for_status()
+                data = response.json()
+            break
+        if data is None:
+            _record_failure("模型服务持续不可用")
+            raise LLMError("模型服务持续不可用")
     except httpx.HTTPStatusError as exc:
         detail = exc.response.text[:300] if exc.response is not None else ""
         message = f"HTTP {exc.response.status_code}: {detail}"
         _record_failure(message)
         raise LLMError(message) from exc
+    except LLMError:
+        raise
     except Exception as exc:  # noqa: BLE001 - 网络异常统一上抛
         message = f"请求失败：{exc}"
         _record_failure(message)
@@ -121,17 +137,25 @@ async def chat_completion(
     return str(content)
 
 
-_JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+_JSON_DECODER = json.JSONDecoder()
 
 
 def extract_json(text: str) -> dict | None:
+    """从模型输出里取出第一个完整 JSON 对象。
+
+    不用贪婪正则：模型偶尔在 JSON 前后各带一段说明，或一次返回多个对象，
+    ``\\{.*\\}`` 会把它们串成一个非法字符串导致解析失败。
+    """
     clean = (text or "").strip()
     clean = re.sub(r"^```(?:json)?|```$", "", clean, flags=re.MULTILINE).strip()
-    match = _JSON_BLOCK_RE.search(clean)
-    if not match:
-        return None
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
+    index = clean.find("{")
+    while index != -1:
+        try:
+            data, _end = _JSON_DECODER.raw_decode(clean[index:])
+        except json.JSONDecodeError:
+            index = clean.find("{", index + 1)
+            continue
+        if isinstance(data, dict):
+            return data
+        index = clean.find("{", index + 1)
+    return None

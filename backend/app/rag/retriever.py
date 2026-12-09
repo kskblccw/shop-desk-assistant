@@ -28,6 +28,9 @@ log = get_logger("retriever")
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_RE = re.compile(r"[a-zA-Z0-9_]{2,}")
+_SENTENCE_ENDS = "。！？!?；;\n"
+# 一条消息最多拆成几个查询；再多会明显拉长检索耗时
+MAX_QUERY_COUNT = 3
 _STOP_TERMS = {
     "你好",
     "我们",
@@ -224,12 +227,8 @@ def invalidate_cache(account_id: str | None = None) -> None:
         _cache.pop(account_id, None)
 
 
-def _rrf_fuse(
-    bm25_hits: list[Hit],
-    vector_hits: list[Hit],
-    *,
-    limit: int,
-) -> list[Hit]:
+def _rrf_fuse_groups(groups: list[tuple[str, list[Hit]]], *, limit: int) -> list[Hit]:
+    """按排名做 RRF 融合。多 query 召回时把每个 query 的关键词/向量排名都放进 groups。"""
     settings = get_settings()
     k = max(1, settings.rag_rrf_k)
     weights = {"vector": settings.rag_vector_weight, "keyword": settings.rag_keyword_weight}
@@ -237,7 +236,7 @@ def _rrf_fuse(
     best: dict[int, Hit] = {}
     sources: dict[int, set[str]] = {}
 
-    for source, hits in (("vector", vector_hits), ("keyword", bm25_hits)):
+    for source, hits in groups:
         weight = weights.get(source, 1.0)
         for rank, hit in enumerate(hits, start=1):
             fused[hit.chunk_id] = fused.get(hit.chunk_id, 0.0) + weight / (k + rank)
@@ -263,30 +262,17 @@ def _rrf_fuse(
     return results
 
 
-async def search(
-    db: AsyncSession,
+async def _rank(
+    snapshot: _IndexSnapshot,
     query: str,
     *,
-    account_id: str,
-    top_k: int | None = None,
-    min_vector_score: float | None = None,
-    with_log: bool = True,
-) -> list[Hit]:
-    started = time.perf_counter()
-    clean = (query or "").strip()
-    if not clean:
-        return []
-
-    settings = get_settings()
-    limit = top_k or settings.rag_top_k
-    candidates = max(limit, settings.rag_candidates)
-    threshold = (
-        settings.rag_min_vector_score if min_vector_score is None else min_vector_score
-    )
-    snapshot = await _get_snapshot(db, account_id)
-
+    candidates: int,
+    threshold: float,
+    embed_timeout: float | None = None,
+) -> tuple[list[Hit], list[Hit]]:
+    """单个查询的关键词排名与向量排名。"""
     keyword_hits: list[Hit] = []
-    for index, score in snapshot.bm25.search(clean, candidates):
+    for index, score in snapshot.bm25.search(query, candidates):
         chunk_id, document_id, title, content, _embedding, created_at = snapshot.rows[index]
         keyword_hits.append(
             Hit(chunk_id, document_id, title, content, score, ("keyword",), created_at)
@@ -294,8 +280,8 @@ async def search(
 
     vector_hits: list[Hit] = []
     if snapshot.vector_matrix is not None:
-        query_vector = np.asarray(await embeddings.embed_query(clean), dtype=np.float32)
-        if query_vector.size == snapshot.vector_matrix.shape[1]:
+        query_vector = await _embed_query(query, embed_timeout)
+        if query_vector.size and query_vector.size == snapshot.vector_matrix.shape[1]:
             norm = float(np.linalg.norm(query_vector)) or 1e-9
             scores = snapshot.vector_matrix @ (query_vector / norm)
             order = np.argsort(scores)[::-1][:candidates]
@@ -309,8 +295,69 @@ async def search(
                 vector_hits.append(
                     Hit(chunk_id, document_id, title, content, similarity, ("vector",), created_at)
                 )
+    return keyword_hits, vector_hits
 
-    hits = _rrf_fuse(keyword_hits, vector_hits, limit=limit)
+
+async def _embed_query(query: str, timeout: float | None) -> np.ndarray:
+    """查询向量算不出来（超时、服务异常）时返回空数组，本次只走关键词召回。"""
+    call = embeddings.embed_query(query)
+    try:
+        raw = await (asyncio.wait_for(call, timeout=timeout) if timeout is not None else call)
+    except Exception:  # noqa: BLE001 - 向量服务故障不能打断回复
+        log.warning("embed_query_failed_fallback_keyword")
+        return np.asarray([], dtype=np.float32)
+    return np.asarray(raw or [], dtype=np.float32)
+
+
+async def search_multi(
+    db: AsyncSession,
+    queries: list[str],
+    *,
+    account_id: str,
+    top_k: int | None = None,
+    min_vector_score: float | None = None,
+    with_log: bool = True,
+    embed_timeout: float | None = None,
+) -> list[Hit]:
+    """多 query 召回：一条消息问了几件事，就分别检索再融合排名。
+
+    单 query 只会命中其中一个意图，多意图问题因此经常漏召回；这里让每个 query
+    各自出排名，最后统一做 RRF，避免某个意图被另一个意图的高分词挤掉。
+    """
+    started = time.perf_counter()
+    clean: list[str] = []
+    for raw in queries or []:
+        text = str(raw or "").strip()
+        if text and text not in clean:
+            clean.append(text)
+    clean = clean[:MAX_QUERY_COUNT]
+    if not clean:
+        return []
+
+    settings = get_settings()
+    limit = top_k or settings.rag_top_k
+    candidates = max(limit, settings.rag_candidates)
+    threshold = (
+        settings.rag_min_vector_score if min_vector_score is None else min_vector_score
+    )
+    snapshot = await _get_snapshot(db, account_id)
+
+    groups: list[tuple[str, list[Hit]]] = []
+    # 查询向量共用一段时间预算：向量服务变慢时不能把整条回复链拖到超时
+    embed_deadline = (time.monotonic() + embed_timeout) if embed_timeout else None
+    for text in clean:
+        left = max(0.0, embed_deadline - time.monotonic()) if embed_deadline else None
+        keyword_hits, vector_hits = await _rank(
+            snapshot,
+            text,
+            candidates=candidates,
+            threshold=threshold,
+            embed_timeout=left,
+        )
+        groups.append(("keyword", keyword_hits))
+        groups.append(("vector", vector_hits))
+
+    hits = _rrf_fuse_groups(groups, limit=limit)
     if settings.rag_min_score > 0:
         hits = [hit for hit in hits if hit.score >= settings.rag_min_score]
 
@@ -320,7 +367,7 @@ async def search(
             await repo.add_retrieval_log(
                 db,
                 account_id=account_id,
-                query=clean,
+                query=" | ".join(clean)[:400],
                 top_score=hits[0].score if hits else 0.0,
                 hits=len(hits),
                 elapsed_ms=elapsed_ms,
@@ -330,22 +377,59 @@ async def search(
     return hits
 
 
+async def search(
+    db: AsyncSession,
+    query: str,
+    *,
+    account_id: str,
+    top_k: int | None = None,
+    min_vector_score: float | None = None,
+    with_log: bool = True,
+) -> list[Hit]:
+    return await search_multi(
+        db,
+        [query],
+        account_id=account_id,
+        top_k=top_k,
+        min_vector_score=min_vector_score,
+        with_log=with_log,
+    )
+
+
+def _fit_body(text: str, limit: int) -> str:
+    """把片段正文压到字数上限内，尽量在句末截断，不切半句。"""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    cut = max(window.rfind(mark) for mark in _SENTENCE_ENDS)
+    if cut >= int(limit * 0.5):
+        return window[: cut + 1].rstrip()
+    return window.rstrip() + "…"
+
+
 def format_context(hits: list[Hit], *, max_chars: int | None = None) -> str:
     if not hits:
         return ""
     settings = get_settings()
     budget = max_chars or settings.rag_max_context_chars
+    separator = "\n\n---\n\n"
     lines: list[str] = []
     used = 0
+    total = len(hits)
     for index, hit in enumerate(hits, start=1):
+        # 剩余字数在剩余片段之间平分：否则排在后面的片段会被硬截得只剩半句，
+        # 一条消息问几件事时，排在第三件的知识就读不全
+        left = total - index + 1
+        allowance = (budget - used) // left
         stamp = local_time(hit.created_at)
         stamp_text = f"（入库时间：{stamp}）" if stamp else ""
-        block = f"[{index}] 《{hit.title}》{stamp_text}\n{hit.content.strip()}"
-        if used + len(block) > budget:
-            remaining = budget - used
-            if remaining > 80:
-                lines.append(block[:remaining].rstrip() + "…")
+        header = f"[{index}] 《{hit.title}》{stamp_text}\n"
+        body = _fit_body(hit.content.strip(), allowance - len(header))
+        if not body:
             break
+        block = header + body
         lines.append(block)
-        used += len(block)
-    return "\n\n---\n\n".join(lines)
+        used += len(block) + len(separator)
+    return separator.join(lines)

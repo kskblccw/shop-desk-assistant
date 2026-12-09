@@ -13,6 +13,7 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db import repositories as repo
 from app.db.session import session_factory
+from app.rag import indexer
 
 log = get_logger("maintenance")
 
@@ -45,6 +46,9 @@ async def run_once() -> dict:
         removed_events = await repo.purge_ingest_events(db, settings.ingest_event_retention_days)
         # 回执只需覆盖「消息被反复上报」的窗口，保留 2 天足够
         removed_acks = await repo.purge_message_acks(db, 48)
+        removed_messages = await repo.purge_messages(db, settings.message_retention_days)
+        # 入库时向量化失败的文档在这里补算向量
+        backfilled_documents = await indexer.backfill_embeddings(db)
 
     _last_run = datetime.now().isoformat(timespec="seconds")
     result = {
@@ -52,6 +56,8 @@ async def run_once() -> dict:
         "retrieval_logs": removed_logs,
         "ingest_events": removed_events,
         "message_acks": removed_acks,
+        "messages": removed_messages,
+        "backfilled_documents": backfilled_documents,
     }
     if any(result.values()):
         log.info("maintenance_round %s", result)

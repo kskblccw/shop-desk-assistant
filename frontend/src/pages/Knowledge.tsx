@@ -40,6 +40,10 @@ export default function Knowledge() {
   const [rebuilding, setRebuilding] = useState(false);
   const [detail, setDetail] = useState<DocumentDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editTitle, setEditTitle] = useState("");
+  const [editContent, setEditContent] = useState("");
+  const [saving, setSaving] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const load = async (term = keyword) => {
@@ -82,6 +86,7 @@ export default function Knowledge() {
 
   const openDetail = async (document: Document) => {
     setDetail(null);
+    setEditing(false);
     setDetailLoading(true);
     try {
       const result = await api.documentDetail(document.id);
@@ -90,6 +95,38 @@ export default function Knowledge() {
       toast((error as Error).message, "err");
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const closeDetail = () => {
+    setDetail(null);
+    setEditing(false);
+  };
+
+  const startEdit = () => {
+    if (!detail) return;
+    setEditTitle(detail.title);
+    setEditContent(detail.content);
+    setEditing(true);
+  };
+
+  const saveEdit = async () => {
+    if (!detail) return;
+    if (!editTitle.trim() || !editContent.trim()) {
+      toast("标题和内容都要填写", "err");
+      return;
+    }
+    setSaving(true);
+    try {
+      const result = await api.updateDocument(detail.id, editTitle.trim(), editContent.trim());
+      setDetail({ ...result.document, content: editContent.trim() });
+      setEditing(false);
+      toast(result.message || "已保存并重新索引", "ok");
+      await load();
+    } catch (error) {
+      toast((error as Error).message, "err");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -462,7 +499,7 @@ export default function Knowledge() {
         <div
           className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/30 px-4 backdrop-blur-sm"
           onClick={() => {
-            if (!detailLoading) setDetail(null);
+            if (!detailLoading && !saving) closeDetail();
           }}
         >
           <div
@@ -480,25 +517,69 @@ export default function Knowledge() {
                     : ""}
                 </p>
               </div>
-              <button
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100"
-                onClick={() => setDetail(null)}
-                title="关闭"
-              >
-                <IconX size={16} />
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                {detail && !editing ? (
+                  <button
+                    className="rounded-lg px-2.5 py-1.5 text-xs text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
+                    onClick={startEdit}
+                  >
+                    编辑
+                  </button>
+                ) : null}
+                <button
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100"
+                  onClick={closeDetail}
+                  title="关闭"
+                >
+                  <IconX size={16} />
+                </button>
+              </div>
             </div>
-            <div className="mt-5 flex-1 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50/60 p-4">
-              {detailLoading ? (
-                <div className="flex items-center justify-center py-10 text-slate-400">
-                  <Spinner />
+            {editing ? (
+              <div className="mt-5 flex min-h-0 flex-1 flex-col gap-3">
+                <div>
+                  <label className="label">标题</label>
+                  <input
+                    className="input"
+                    value={editTitle}
+                    onChange={(event) => setEditTitle(event.target.value)}
+                  />
                 </div>
-              ) : (
-                <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-700">
-                  {detail?.content}
-                </p>
-              )}
-            </div>
+                <div className="flex min-h-0 flex-1 flex-col">
+                  <label className="label">正文</label>
+                  <textarea
+                    className="input min-h-[300px] flex-1 resize-none leading-relaxed"
+                    value={editContent}
+                    onChange={(event) => setEditContent(event.target.value)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="mt-5 flex-1 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50/60 p-4">
+                {detailLoading ? (
+                  <div className="flex items-center justify-center py-10 text-slate-400">
+                    <Spinner />
+                  </div>
+                ) : (
+                  <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-700">
+                    {detail?.content}
+                  </p>
+                )}
+              </div>
+            )}
+            {editing ? (
+              <div className="mt-4 flex shrink-0 items-center justify-between gap-3">
+                <p className="text-[11px] text-slate-400">保存后会重新切片并向量化，立即参与检索</p>
+                <div className="flex gap-2">
+                  <button className="btn-ghost" disabled={saving} onClick={() => setEditing(false)}>
+                    取消
+                  </button>
+                  <button className="btn-primary" disabled={saving} onClick={saveEdit}>
+                    {saving ? <Spinner /> : null} 保存
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}

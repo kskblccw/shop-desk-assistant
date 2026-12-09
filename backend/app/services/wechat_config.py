@@ -17,8 +17,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai_engine": "openai_api",
     "openai_api": {
         "api_key": "",
-        "api_base": "https://api.xiaomimimo.com/v1",
-        "model": "mimo-v2.6-flash",
+        "api_base": "https://api.deepseek.com",
+        "model": "deepseek-chat",
         "temperature": 0.7,
     },
     "system_prompt": (
@@ -53,9 +53,31 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retrieval_prompt": (
         "【知识库检索】回答要依赖档口事实时先申请检索：拿货价、阶梯价、起批量、混批、现货、尺码颜色、"
         "补货、上新、运费、代发、退换售后。\n"
-        "做法：need_knowledge=true、reply 留空，search_query 写清要查什么——"
+        "做法：need_knowledge=true、reply 留空，search_queries 写清要查什么——"
         "把「这个、那款」补全成具体款名或款号，如「秋季连帽卫衣的批发价和现货数量」，别照抄原句。\n"
+        "一条消息问了几件事就写几条（最多 3 条），比如「卫衣黑色有货吗、100 件什么价、能不能代发」"
+        "要拆成现货、价格、代发三条，否则只会查到其中一件。\n"
         "寒暄、道谢、闲聊、安抚、确认收到，直接回，不用检索。"
+    ),
+    "eval_prompt": (
+        "你是微信客服回复的质检员。只看一条候选回复能不能直接发给客户，不负责重写。\n\n"
+        "【判不合格】\n"
+        "1. 出现参考资料和客户消息里都没有的具体事实：价格、起批量、库存数、尺码、发货时间、款号；\n"
+        "2. 改写了参考资料里的数字或规则；\n"
+        "3. 答非所问，或漏掉客户这次问的核心问题；\n"
+        "4. 含链接、手机号、二维码、微信号；\n"
+        "5. 含「保证、承诺、绝对、百分百、最低价、一定能、包退包换」等承诺性表述；\n"
+        "6. 超过 80 字，或分点、markdown、表情堆砌；\n"
+        "7. 自称 AI、机器人，或提到「知识库」「系统」「检索」；\n"
+        "8. 明显客服模板腔，不像档口助理发微信。\n\n"
+        "【判合格】\n"
+        "- 短句、口语，直接回答客户这次问的事；\n"
+        "- 具体事实都能在参考资料或客户自己的话里找到；\n"
+        "- 没依据时明确说去确认，而不是编一个数；\n"
+        "- 没有明显问题时一律判合格，不要为了挑刺而挑刺。\n\n"
+        "【输出】只输出 JSON，不要其他文字：\n"
+        '{"passed": true 或 false, "score": 0~1, "issues": ["一句话指出问题"], "suggestion": "一句话说明该怎么改"}\n'
+        "score 低于 0.6 视为不合格。宁可判不合格，也不要放行编造的内容。"
     ),
     "reply_prefix": "",
     "include_prefix": False,
@@ -63,7 +85,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "whitelist": [],
     "blacklist": ["微信团队", "文件传输助手", "腾讯新闻", "微信支付", "服务通知", "订阅号消息"],
     "escalation_enabled": True,
-    "escalate_min_confidence": 0.55,
     "reply_delay_seconds": [30, 120],
     "check_interval_seconds": 0.8,
     "foreground_only": True,
@@ -177,16 +198,6 @@ def knowledge_config(config: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {"enabled": True}
     return raw
-
-
-def escalation_threshold(config: dict[str, Any]) -> float:
-    """转本人置信度阈值：模型自评把握低于该值时转本人；页面没配时回落 .env。"""
-    raw = (config or {}).get("escalate_min_confidence")
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return get_settings().escalate_min_confidence
-    return min(1.0, max(0.0, value))
 
 
 def knowledge_limits(config: dict[str, Any]) -> dict[str, float | int | None]:

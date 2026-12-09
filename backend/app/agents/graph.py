@@ -6,8 +6,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 from langgraph.graph import END, START, StateGraph
 
+from app.agents import evaluator
 from app.agents.context import get_context
 from app.agents.guard import guard_node
 from app.agents.policy import apply_reply_policy, clean_reply
@@ -23,6 +27,8 @@ from app.services import llm, wechat_config
 log = get_logger("agent_graph")
 
 REFUSAL_HINTS = ("不知道", "不清楚", "无法回答", "不确定", "抱歉", "稍后回复", "问一下", "确认一下")
+# 检索时查询向量的总时间预算（含重试）：向量服务变慢时不能拖垮整条回复链
+EMBED_BUDGET_SECONDS = 8.0
 # 模型偶发返回空白内容（reasoning 模型常见），重试一次；不强迫它必须回复
 _RETRY_NOTE = "上一次没有输出可用内容。这次请输出完整 JSON；如果确实不需要回复，就按 silent 返回。"
 _GRAPH = None
@@ -39,6 +45,49 @@ def _as_bool(value, default: bool) -> bool:
     return bool(value)
 
 
+def _remaining_budget(ctx: dict) -> float:
+    """整条链剩余预算（秒）。
+
+    生成、检索、质检、重写共用一份预算：超时不再发起新的模型调用，
+    保证后端一定在 worker 的 ATTENDANT_TIMEOUT 之前把结果返回。
+    """
+    total = float(get_settings().agent_budget_seconds)
+    started = float(ctx.get("started_at") or 0.0)
+    if not started:
+        return total
+    return total - (time.monotonic() - started)
+
+
+def _call_timeout(ctx: dict) -> float:
+    """单次模型调用的超时：取单次上限与剩余预算的较小值。"""
+    return max(5.0, min(get_settings().llm_timeout_seconds, _remaining_budget(ctx)))
+
+
+def normalize_queries(raw_list, raw_single) -> list[str]:
+    """把模型给的检索词收敛成 1~3 条：多意图时每条查一件事。
+
+    兼容三种写法：search_queries 数组、search_queries 字符串、旧的单个 search_query。
+    """
+    if isinstance(raw_list, str):
+        raw_list = [raw_list]
+    items: list[str] = []
+    if isinstance(raw_list, list):
+        for item in raw_list:
+            if item is None:
+                continue
+            text = str(item).strip()[:120]
+            if text:
+                items.append(text)
+    single = str(raw_single or "").strip()[:200]
+    if single:
+        items.append(single)
+    unique: list[str] = []
+    for item in items:
+        if item not in unique:
+            unique.append(item)
+    return unique[:3]
+
+
 async def retrieve_node(state: AgentState) -> dict:
     """知识库检索：由决策层按需触发，检索结果回填后交回决策层。"""
     ctx = get_context()
@@ -47,21 +96,31 @@ async def retrieve_node(state: AgentState) -> dict:
     if not kb.get("enabled", True):
         return {"knowledge": "", "retrieval_done": True, "need_knowledge": False}
     limits = wechat_config.knowledge_limits(cfg)
-    # 检索用模型给出的「要查什么」，比原句更能消解指代；没给就退回原文
-    query = (state.get("search_query") or state.get("text") or "").strip()
+    # 检索用模型给出的「要查什么」：一条消息问了几件事就分别查，避免只召回其中一件
+    queries = list(state.get("search_queries") or [])
+    if not queries:
+        single = (state.get("search_query") or state.get("text") or "").strip()
+        queries = [single] if single else []
+    if not queries:
+        return {"knowledge": "", "retrieval_done": True, "need_knowledge": False}
     try:
-        hits = await retriever.search(
+        hits = await retriever.search_multi(
             ctx["db"],
-            query,
+            queries,
             account_id=ctx["account_id"],
             top_k=limits["top_k"],
             min_vector_score=limits["min_vector_score"],
+            # 预演不写检索日志，避免污染检索统计
+            with_log=not ctx.get("dry_run"),
+            # 查询向量最多占这么多时间，超时则本次只按关键词召回
+            embed_timeout=max(2.0, min(EMBED_BUDGET_SECONDS, _remaining_budget(ctx) - 5.0)),
         )
     except Exception:  # noqa: BLE001 - 检索失败退化为无知识库回答（更保守）
         log.exception("retrieve_failed")
         return {"knowledge": "", "retrieval_done": True, "need_knowledge": False}
     return {
         "knowledge": retriever.format_context(hits, max_chars=limits["max_chars"]),
+        "knowledge_hits": [hit.to_dict() for hit in hits],
         "retrieval_done": True,
         "need_knowledge": False,
     }
@@ -85,10 +144,10 @@ async def decide_node(state: AgentState) -> dict:
             "confidence": confidence,
         }
 
-    def retrieve_payload(reason: str, confidence: float, query: str) -> dict:
+    def retrieve_payload(reason: str, confidence: float, queries: list[str]) -> dict:
         return {
             "need_knowledge": True,
-            "search_query": query,
+            "search_queries": queries,
             "decision": "answer",
             "reply": "",
             "reason": reason,
@@ -133,6 +192,7 @@ async def decide_node(state: AgentState) -> dict:
         escalation_enabled=escalation_enabled,
         retrieval_done=retrieval_done,
         knowledge_enabled=knowledge_enabled,
+        eval_feedback=str(state.get("eval_feedback") or ""),
     )
     images = state.get("images") or []
 
@@ -180,26 +240,45 @@ async def decide_node(state: AgentState) -> dict:
 
     # 模型偶尔返回空白内容或空回复，先重试一次，避免无谓的静默
     for attempt in (1, 2):
+        # 重试要再花一次时间：剩余预算不够就直接用已有结果，别把整条链拖到 worker 超时
+        if attempt == 2 and _remaining_budget(ctx) <= 5.0:
+            log.info("decide_retry_skipped_budget contact=%s", contact)
+            break
+        timeout = _call_timeout(ctx)
         try:
-            raw = await llm.chat_completion(
-                build_messages(True, attempt == 2),
-                config=cfg,
-                response_format={"type": "json_object"},
+            raw = await asyncio.wait_for(
+                llm.chat_completion(
+                    build_messages(True, attempt == 2),
+                    config=cfg,
+                    response_format={"type": "json_object"},
+                ),
+                timeout=timeout,
             )
             error = None
-        except llm.LLMError as exc:
-            error = exc
+        except (llm.LLMError, TimeoutError) as exc:
+            error = (
+                exc
+                if isinstance(exc, llm.LLMError)
+                else llm.LLMError(f"模型调用超时（>{timeout:.0f} 秒）")
+            )
             # 带图片的请求失败（比如模型不支持视觉）时，退回纯文本重试一次，避免直接兜底刷屏
             if images and (state.get("text") or "").strip():
                 try:
-                    raw = await llm.chat_completion(
-                        build_messages(False, attempt == 2),
-                        config=cfg,
-                        response_format={"type": "json_object"},
+                    raw = await asyncio.wait_for(
+                        llm.chat_completion(
+                            build_messages(False, attempt == 2),
+                            config=cfg,
+                            response_format={"type": "json_object"},
+                        ),
+                        timeout=_call_timeout(ctx),
                     )
                     error = None
-                except llm.LLMError as retry_exc:
-                    error = retry_exc
+                except (llm.LLMError, TimeoutError) as retry_exc:
+                    error = (
+                        retry_exc
+                        if isinstance(retry_exc, llm.LLMError)
+                        else llm.LLMError("模型调用超时")
+                    )
             if error is not None:
                 break
         data = llm.extract_json(raw)
@@ -214,10 +293,14 @@ async def decide_node(state: AgentState) -> dict:
 
     if error is not None:
         log.warning("llm_failed: %s", error)
-        if not escalation_enabled:
-            # 模型不可用时保持沉默，不拿“我确认一下哈”去打扰无需回复的消息
-            return silent_payload(f"大模型调用失败（{error}）", 0.0)
-        return escalate_payload(f"大模型调用失败（{error}）", 0.0, str(error))
+        if images and not (state.get("text") or "").strip():
+            # 纯图片/表情包且模型看不了图（非视觉模型）：静默即可，不能因此拉黑客户
+            log.info("image_only_unreadable contact=%s", contact)
+            return silent_payload("图片/表情包无法识别", 0.0)
+        # 模型服务故障（超时、限流、不可用）不是客户答不了：保持沉默，
+        # 不拉黑、不通知，也不登记回执，模型恢复后客户再来消息会重新处理
+        log.warning("llm_failure_stay_silent contact=%s err=%s", contact, error)
+        return {**silent_payload(f"大模型调用失败（{error}）", 0.0), "system_failure": True}
 
     if data is None:
         cleaned = clean_reply(raw)
@@ -234,15 +317,20 @@ async def decide_node(state: AgentState) -> dict:
                     "confidence": 0.65,
                 }
             return escalate_payload(policy_result["reason"], 0.0)
-        return escalate_payload("模型输出无法解析为有效回复", 0.0)
+        # 模型没按格式输出也属于模型侧故障：静默、不拉黑、不登记回执
+        log.warning("llm_unparsable_stay_silent contact=%s", contact)
+        return {
+            **silent_payload("模型输出无法解析为有效回复", 0.0),
+            "system_failure": True,
+        }
 
     need_reply = _as_bool(data.get("need_reply"), True)
     need_knowledge = _as_bool(data.get("need_knowledge"), False)
     decision = str(data.get("decision") or "").strip().lower()
     reply = clean_reply(str(data.get("reply") or ""))
     reason = str(data.get("reason") or "").strip()[:400]
-    # 模型申请检索时同时给出「要查什么」，检索节点优先用它
-    search_query = str(data.get("search_query") or "").strip()[:200]
+    # 模型申请检索时同时给出「要查什么」，检索节点会逐条查再融合
+    queries = normalize_queries(data.get("search_queries"), data.get("search_query"))
     try:
         confidence = float(data.get("confidence"))
     except (TypeError, ValueError):
@@ -253,7 +341,11 @@ async def decide_node(state: AgentState) -> dict:
 
     # 只有第一轮、且知识库可用时才允许申请检索；检索必须回决策层再判断
     if need_knowledge and not retrieval_done and knowledge_enabled:
-        return retrieve_payload(reason or "需要检索知识库", confidence, search_query)
+        return retrieve_payload(
+            reason or "需要检索知识库",
+            confidence,
+            queries or [str(state.get("text") or "").strip()],
+        )
 
     if not escalation_enabled:
         # 转本人关闭：模型判断答不了就静默，不通知、不拉黑，也不硬凑回复
@@ -261,10 +353,6 @@ async def decide_node(state: AgentState) -> dict:
 
     if decision != "answer" or not reply:
         return escalate_payload(reason or "AI 判断无法回答", confidence)
-    if confidence < wechat_config.escalation_threshold(cfg):
-        return escalate_payload(
-            f"{reason or '把握不足'}（置信度 {confidence:.2f}）", confidence
-        )
 
     policy_result = apply_reply_policy(reply)
     if not policy_result["ok"]:
@@ -287,7 +375,84 @@ def route_after_decide(state: AgentState) -> str:
         return "retrieve"
     if state.get("decision") == "escalate":
         return "escalate"
-    # answer / silent 都直接结束，入口按 decision 落库
+    if state.get("decision") == "answer":
+        return "evaluate"
+    # silent 直接结束，入口按 decision 落库
+    return "end"
+
+
+async def evaluate_node(state: AgentState) -> dict:
+    """独立质检：只判断候选回复能不能发，不合格就带反馈回到决策层重写。
+
+    评估用自己的一套上下文与提示词（见 evaluator），不继承生成侧的完整身份设定。
+    第二次仍不合格时不再重试，直接转本人。
+    """
+    ctx = get_context()
+    cfg = ctx["cfg"]
+    settings = get_settings()
+    contact = state.get("contact") or ""
+    attempt = int(state.get("eval_attempt") or 0) + 1
+    candidate = clean_reply(str(state.get("reply") or ""))
+
+    if not candidate:
+        return {"decision": "escalate", "reason": "候选回复为空", "eval_attempt": attempt}
+
+    # 整条链路要控制在 agent_budget_seconds 内，剩余时间不够就不再质检，直接放行
+    timeout: float | None = None
+    if ctx.get("started_at"):
+        remaining = _remaining_budget(ctx)
+        if remaining <= 3.0:
+            log.info("evaluate_skipped_budget contact=%s", contact)
+            return {"eval_passed": True, "eval_attempt": attempt}
+        timeout = min(settings.llm_timeout_seconds, remaining)
+
+    verdict = await evaluator.evaluate_reply(
+        cfg=cfg,
+        message=state.get("text") or "",
+        reply=candidate,
+        knowledge=state.get("knowledge") or "",
+        previous_feedback=str(state.get("eval_feedback") or ""),
+        timeout=timeout,
+    )
+    log.info(
+        "evaluate_result contact=%s attempt=%s passed=%s score=%.2f issues=%s skipped=%s",
+        contact,
+        attempt,
+        verdict["passed"],
+        verdict["score"],
+        " | ".join(verdict["issues"])[:200],
+        verdict.get("skipped", ""),
+    )
+
+    if verdict["passed"]:
+        return {
+            "eval_passed": True,
+            "eval_attempt": attempt,
+            "eval_score": verdict["score"],
+        }
+
+    feedback = verdict["suggestion"] or "；".join(verdict["issues"]) or "回复不符合要求"
+    if attempt >= 2:
+        return {
+            "decision": "escalate",
+            "reason": f"回复两次未通过质检：{feedback}"[:240],
+            "eval_attempt": attempt,
+            "eval_score": verdict["score"],
+            "eval_feedback": feedback[:200],
+        }
+    return {
+        "eval_passed": False,
+        "eval_attempt": attempt,
+        "eval_score": verdict["score"],
+        "eval_feedback": feedback[:200],
+    }
+
+
+def route_after_evaluate(state: AgentState) -> str:
+    if state.get("decision") == "escalate":
+        return "escalate"
+    if state.get("eval_passed") is False:
+        return "regenerate"
     return "end"
 
 
@@ -297,6 +462,8 @@ async def escalate_node(state: AgentState) -> dict:
     if not bool(cfg.get("escalation_enabled", True)):
         # 转本人开关关闭：只保持沉默，不通知本人、不拉黑
         log.info("escalation_skipped_disabled contact=%s", state.get("contact"))
+        return {}
+    if ctx.get("dry_run"):
         return {}
     await escalation_service.trigger(
         ctx["db"],
@@ -315,6 +482,7 @@ def build_graph():
     builder.add_node("guard", guard_node)
     builder.add_node("decide", decide_node)
     builder.add_node("retrieve", retrieve_node)
+    builder.add_node("evaluate", evaluate_node)
     builder.add_node("escalate", escalate_node)
 
     builder.add_edge(START, "guard")
@@ -331,12 +499,23 @@ def build_graph():
         route_after_decide,
         {
             "retrieve": "retrieve",
+            "evaluate": "evaluate",
             "escalate": "escalate",
             "end": END,
         },
     )
     # 检索后固定回到决策层；retrieval_done 保证不会再进检索
     builder.add_edge("retrieve", "decide")
+    # 质检不通过回到决策层重写（带反馈），第二次仍不通过则转本人
+    builder.add_conditional_edges(
+        "evaluate",
+        route_after_evaluate,
+        {
+            "regenerate": "decide",
+            "escalate": "escalate",
+            "end": END,
+        },
+    )
     builder.add_edge("escalate", END)
     return builder.compile()
 

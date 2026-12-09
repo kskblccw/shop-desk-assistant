@@ -8,13 +8,15 @@ from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.logging import get_logger
 from app.db import repositories as repo
 from app.db.session import get_db
 from app.schemas import HeartbeatIn, ReplyIn, ReplyOut
-from app.services import accounts
+from app.services import accounts, wechat_reply
 from app.services import memory as memory_service
 from app.services import status as status_service
-from app.services import wechat_reply
+
+log = get_logger("wechat_api")
 
 router = APIRouter(tags=["wechat"])
 
@@ -61,7 +63,8 @@ async def reply(
         trigger_type=payload.trigger or "ai",
     )
     conversation_id = str(result.get("conversation_id") or "")
-    if conversation_id:
+    # 只在实际发出回复后检查压缩：静默、重复上报没有新增信息量，不必跑压缩检查
+    if conversation_id and result.get("action") == "reply":
         background.add_task(memory_service.compress_if_needed, account.id, conversation_id)
     if result.get("action") == "reply":
         return ReplyOut(
@@ -88,100 +91,129 @@ async def get_wechat_config(db: AsyncSession = Depends(get_db)) -> dict:
 
 @router.post("/wechat/preview")
 async def preview_reply(payload: ReplyIn, db: AsyncSession = Depends(get_db)) -> dict:
-    """沙盒预演：走真实检索与提示词，但不落库、不发消息、不转本人。"""
-    from app.agents.prompts import NEW_MESSAGE_MARK, build_system_prompt
-    from app.rag import retriever
-    from app.services import account_config, llm, wechat_config
+    """沙盒预演：直接跑线上的同一条决策图（门禁 → 决策 → 按需检索 → 质检 → 最多重写一次），
+    只是关掉落库、发消息、转本人、拉黑这些副作用，并把每一步的轨迹返回给控制台。"""
+    import time
+
+    from app.agents import context as agent_context
+    from app.agents.graph import get_graph
+    from app.db.models import Conversation
+    from app.services import account_config, wechat_config
 
     account = await accounts.active_account(db)
     cfg = await account_config.load_config(db, account.id)
-    limits = wechat_config.knowledge_limits(cfg)
-    hits = await retriever.search(
-        db,
-        payload.text,
-        account_id=account.id,
-        top_k=limits["top_k"],
-        min_vector_score=limits["min_vector_score"],
-        with_log=False,
-    )
-    knowledge = retriever.format_context(hits, max_chars=limits["max_chars"])
+    steps: list[dict] = []
+
+    def step(name: str, detail: str) -> None:
+        steps.append({"step": name, "detail": detail})
+
+    def describe(node: str, update: dict) -> None:
+        queries = update.get("search_queries") or []
+        if node == "guard":
+            step(
+                "skip" if update.get("skip") else "guard",
+                update.get("reason") or "通过门禁（未命中黑名单与主动找本人）",
+            )
+        elif node == "decide" and update.get("need_knowledge"):
+            step("decide", f"申请检索：{' ｜ '.join(queries)}")
+        elif node == "decide":
+            decision = str(update.get("decision") or "")
+            detail = str(update.get("reason") or "无说明")
+            if decision == "answer":
+                detail = f"{update.get('reply') or ''}｜{detail}"
+            step("decide", f"{decision}｜{detail}")
+        elif node == "retrieve":
+            step("retrieve", f"召回 {len(update.get('knowledge_hits') or [])} 个片段，已交回决策层")
+        elif node == "evaluate":
+            if update.get("eval_passed"):
+                step("evaluate", f"质检通过｜得分 {(update.get('eval_score') or 0):.2f}")
+            else:
+                detail = f"质检不通过｜得分 {(update.get('eval_score') or 0):.2f}｜{update.get('eval_feedback') or ''}"
+                step("evaluate" if update.get("decision") == "escalate" else "regenerate", detail)
+        elif node == "escalate":
+            step("escalate", "线上会通知本人并把该好友加入黑名单")
+
+    # 与线上 handle_incoming 一致：同一份配置、同一套历史与记忆准备；
+    # 预演不为陌生好友新建会话，避免控制台里出现测试联系人
     conversation = await repo.get_conversation_by_contact(
         db, payload.contact, account_id=account.id
     )
-    memory_summary = (
-        await memory_service.get_summary(db, conversation.id) if conversation else ""
-    )
-    episodes = (
-        await memory_service.retrieve_episodes(db, conversation.id, payload.text)
-        if conversation
-        else ""
-    )
-    prior_escalation = (
-        await repo.has_escalation(db, conversation.id) if conversation else False
-    )
-    system_prompt = build_system_prompt(
-        cfg=cfg,
-        contact=payload.contact,
-        persona=wechat_config.persona_for(cfg, payload.contact),
-        knowledge=knowledge,
-        memory=memory_summary,
-        episodes=episodes,
-        prior_escalation=prior_escalation,
-        escalation_enabled=bool(cfg.get("escalation_enabled", True)),
-        retrieval_done=True,
-        knowledge_enabled=bool(wechat_config.knowledge_config(cfg).get("enabled", True)),
-    )
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {
-            "role": "user",
-            "content": llm.build_user_content(
-                f"{NEW_MESSAGE_MARK}\n{payload.text}", payload.images
-            ),
-        },
-    ]
-    try:
-        raw = await llm.chat_completion(
-            messages, config=cfg, response_format={"type": "json_object"}
+    if conversation is None:
+        conversation = Conversation(
+            account_id=account.id, contact=payload.contact[:200], auto_reply=True
         )
-    except llm.LLMError as exc:
-        return {"ok": False, "error": str(exc), "knowledge": [hit.to_dict() for hit in hits]}
-
-    data = llm.extract_json(raw) or {"decision": "unknown", "reply": raw}
-    decision = str(data.get("decision") or "")
-    reply = str(data.get("reply") or "")
-    reason = str(data.get("reason") or "")
-    if (
-        decision == "answer"
-        and bool(cfg.get("escalation_enabled", True))
-        and reply
-    ):
-        # 与真实链路一致：把握低于页面配置的阈值时，不自己回，转本人
-        limit = wechat_config.escalation_threshold(cfg)
-        try:
-            confidence = float(data.get("confidence"))
-        except (TypeError, ValueError):
-            confidence = 0.0
-        if confidence < limit:
-            decision, reply = "escalate", ""
-            reason = f"{reason or '把握不足'}（置信度 {confidence:.2f} < 阈值 {limit:.2f}）"
-    if decision == "answer":
-        from app.agents.policy import apply_reply_policy
-
-        policy_result = apply_reply_policy(reply)
-        if not policy_result["ok"]:
-            decision, reply, reason = "escalate", "", policy_result["reason"]
-        else:
-            reply = policy_result["reply"]
-    return {
-        "ok": True,
-        "decision": decision,
-        "reply": reply,
-        "reason": reason,
-        "confidence": data.get("confidence"),
-        "blacklisted": wechat_config.is_blacklisted(cfg, payload.contact),
-        "knowledge": [hit.to_dict() for hit in hits],
+    _history_rows, history, memory_summary = await wechat_reply.load_history(db, conversation)
+    episodes, prior_escalation = await wechat_reply.load_recall_context(
+        db, conversation, payload.text or "", history
+    )
+    state = {
+        "contact": payload.contact,
+        "text": payload.text or "",
+        "images": payload.images,
+        "confidence": 0.0,
     }
+    token = agent_context.set_context(
+        {
+            "db": db,
+            "cfg": cfg,
+            "account_id": account.id,
+            "conversation": conversation,
+            "history": history,
+            "memory": memory_summary,
+            "episodes": episodes,
+            "prior_escalation": prior_escalation,
+            "trigger_type": "preview",
+            "fingerprint": "",
+            "started_at": time.monotonic(),
+            "dry_run": True,
+        }
+    )
+    final: dict = dict(state)
+    error = ""
+    try:
+        async for chunk in get_graph().astream(
+            state,
+            config={"run_name": "wechat_preview", "tags": ["wechat", "preview"]},
+            stream_mode="updates",
+        ):
+            for node, update in chunk.items():
+                update = update or {}
+                describe(node, update)
+                final.update(update)
+    except Exception as exc:  # noqa: BLE001 - 预演失败只回报错误，不产生任何副作用
+        log.exception("preview_failed")
+        error = str(exc)
+    finally:
+        agent_context.reset_context(token)
+
+    decision = str(final.get("decision") or "silent")
+    knowledge = final.get("knowledge_hits") or []
+    result = {
+        "ok": not error,
+        "knowledge": knowledge,
+        "blacklisted": wechat_config.is_blacklisted(cfg, payload.contact),
+        "steps": steps,
+    }
+    if error:
+        result["error"] = error
+        return result
+    evaluation = None
+    if final.get("eval_attempt"):
+        evaluation = {
+            "passed": bool(final.get("eval_passed")),
+            "score": float(final.get("eval_score") or 0.0),
+            "issues": [],
+            "suggestion": final.get("eval_feedback") or "",
+        }
+    result.update(
+        decision=decision,
+        reply=str(final.get("reply") or "") if decision == "answer" else "",
+        reason=str(final.get("reason") or ""),
+        confidence=final.get("confidence"),
+        system_failure=bool(final.get("system_failure")),
+        evaluation=evaluation,
+    )
+    return result
 
 
 @router.get("/logs")

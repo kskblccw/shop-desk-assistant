@@ -21,8 +21,7 @@ def is_target_bot_process(proc):
 
         # 1. 严格排除所有形态的 GUI 控制中心 (GUI 绝对豁免，优先判定)
         gui_keywords = [
-            "gui", "控制中心", "wechat_bot_gui",
-            "微信ai自动回复", "微信ai回复(开发版)", "微信ai回复（开发版）", "微信ai回复-开发版"
+            "gui", "控制中心", "wechat_bot_gui", "微信助手控制台"
         ]
         if any(k in name or k in cmd_str for k in gui_keywords):
             return False
@@ -31,10 +30,10 @@ def is_target_bot_process(proc):
         if "稳定版" in cmd_str or "wechat_ai_bot_stable" in cmd_str:
             return False
 
-        # 3. 精准命中开发版后台守护核心 (源码模式与打包模式)
+        # 3. 精准命中后台守护核心 (源码模式与打包模式)
         if "wechat_ai_bot_dev" in name or "wechat_ai_bot_dev.py" in cmd_str:
             return True
-        if "wechat_ai_bot" in name and "微信ai回复_开发版" in cmd_str:
+        if "wechat_ai_bot" in name and "微信助手控制台" in cmd_str:
             return True
     except Exception:
         pass

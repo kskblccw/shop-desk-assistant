@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 import numpy as np
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -385,18 +385,21 @@ async def add_message_ack(
     """登记已处理回执；并发重复写入时按已存在处理，不影响本次请求。"""
     if not fingerprint:
         return
-    db.add(
-        MessageAck(
-            account_id=account_id,
-            conversation_id=conversation_id,
-            fingerprint=fingerprint,
-            action=action,
-        )
+    # 同一句话隔一段时间再发时，旧回执还在（保留 48 小时）但已超出去重有效期，
+    # 直接插入会撞唯一约束；这里改为刷新旧回执的时间，让它重新生效。
+    payload = {
+        "account_id": account_id,
+        "conversation_id": conversation_id,
+        "fingerprint": fingerprint,
+        "action": action,
+        "created_at": utcnow(),
+    }
+    statement = sqlite_insert(MessageAck).values(**payload)
+    statement = statement.on_conflict_do_update(
+        index_elements=["conversation_id", "fingerprint"], set_=payload
     )
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
+    await db.execute(statement)
+    await db.commit()
 
 
 async def purge_message_acks(db: AsyncSession, hours: int) -> int:
@@ -515,6 +518,46 @@ async def list_conversation_episodes(
         )
     ).all()
     return list(rows)
+
+
+async def set_memory_summary(
+    db: AsyncSession,
+    *,
+    conversation_id: str,
+    account_id: str,
+    summary: str,
+) -> ConversationMemory:
+    """人工修正常驻记忆；until_message_id 保持不变，不影响历史原文的过滤。"""
+    memory = await db.get(ConversationMemory, conversation_id)
+    if memory is None:
+        memory = ConversationMemory(
+            conversation_id=conversation_id,
+            account_id=account_id,
+            summary=summary,
+            until_message_id=0,
+            compressed_count=0,
+        )
+        db.add(memory)
+    else:
+        memory.summary = summary
+        memory.updated_at = utcnow()
+    await db.commit()
+    await db.refresh(memory)
+    return memory
+
+
+async def delete_episode(
+    db: AsyncSession, *, conversation_id: str, episode_id: int
+) -> bool:
+    """删除一条事件记忆，删掉后下一轮检索立即不再命中。"""
+    result = await db.execute(
+        delete(ConversationEpisode).where(
+            ConversationEpisode.id == int(episode_id),
+            ConversationEpisode.conversation_id == conversation_id,
+        )
+    )
+    await db.commit()
+    return bool(result.rowcount)
 
 
 async def list_conversations(
@@ -695,12 +738,50 @@ async def escalation_stats(db: AsyncSession, *, account_id: str) -> dict:
     }
 
 
+async def list_escalations_notify_failed(
+    db: AsyncSession, *, account_id: str | None = None, hours: int = 24, limit: int = 20
+) -> list[Escalation]:
+    """近段时间内「已转本人但通知没发出去」的记录，用于补发通知与首页告警。"""
+    cutoff = utcnow() - timedelta(hours=max(1, hours))
+    conditions = [
+        Escalation.status == "pending",
+        Escalation.notify_status != "sent",
+        Escalation.created_at >= cutoff,
+    ]
+    if account_id is not None:
+        conditions.append(Escalation.account_id == account_id)
+    return list(
+        (
+            await db.scalars(
+                select(Escalation)
+                .where(*conditions)
+                .order_by(Escalation.created_at.desc())
+                .limit(limit)
+            )
+        ).all()
+    )
+
+
+async def list_documents_missing_embeddings(db: AsyncSession, *, limit: int = 200) -> list[str]:
+    """存在「没有向量」的切片的文档：入库时向量化失败，需要补算。"""
+    return list(
+        (
+            await db.scalars(
+                select(KbDocument.id)
+                .join(KbChunk, KbChunk.document_id == KbDocument.id)
+                .where(KbChunk.embedding.is_(None))
+                .distinct()
+                .limit(limit)
+            )
+        ).all()
+    )
+
+
 # ── 运行时状态 ────────────────────────────────────────────────────────────────
 
 
 async def set_kv(db: AsyncSession, key: str, value: dict) -> None:
     payload = json.dumps(value, ensure_ascii=False)
-    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
     statement = sqlite_insert(KvState).values(key=key, value=payload)
     statement = statement.on_conflict_do_update(index_elements=["key"], set_={"value": payload})
@@ -740,6 +821,27 @@ async def purge_ingest_events(db: AsyncSession, days: int) -> int:
 
     cutoff = utcnow() - timedelta(days=max(1, days))
     result = await db.execute(delete(IngestEvent).where(IngestEvent.created_at < cutoff))
+    await db.commit()
+    return int(result.rowcount or 0)
+
+
+async def purge_messages(db: AsyncSession, days: int) -> int:
+    """删除超过保留期的聊天原文。
+
+    只删「已经压缩进长期记忆」的部分（message.id <= memory.until_message_id），
+    没压缩过的旧消息一律保留，否则会丢上下文。
+    """
+    if days <= 0:
+        return 0
+    cutoff = utcnow() - timedelta(days=max(1, days))
+    memory_until = (
+        select(ConversationMemory.until_message_id)
+        .where(ConversationMemory.conversation_id == Message.conversation_id)
+        .scalar_subquery()
+    )
+    result = await db.execute(
+        delete(Message).where(Message.created_at < cutoff, Message.id <= memory_until)
+    )
     await db.commit()
     return int(result.rowcount or 0)
 

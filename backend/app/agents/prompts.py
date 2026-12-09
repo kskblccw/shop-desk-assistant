@@ -8,12 +8,14 @@ from app.services.wechat_config import DEFAULT_CONFIG
 
 DECISION_FORMAT = """【输出格式】只输出完整 JSON，不要其他文字：
 {"need_reply":true,"need_knowledge":false,"decision":"answer","reply":"要发的话","reason":"依据","confidence":0.9}
-改法：查知识库→need_knowledge=true、reply 留空、加 search_query；不回→need_reply=false、decision="silent"；转老板→decision="escalate"、reply 留空。
+改法：查知识库→need_knowledge=true、reply 留空、加 search_queries；不回→need_reply=false、decision="silent"；转老板→decision="escalate"、reply 留空。
+search_queries 是字符串数组：一条消息问了几件事就拆成几条，每条只查一件事、把「这个/那款」补全成具体款名款号，最多 3 条。
 reply 只写要发出去的话：不带时间日期、方括号前缀、不自报身份。confidence 为 0~1。"""
 
 DECISION_FORMAT_NO_ESCALATE = """【输出格式】只输出完整 JSON，不要其他文字：
 {"need_reply":true,"need_knowledge":false,"decision":"answer","reply":"要发的话","reason":"依据","confidence":0.9}
-改法：查知识库→need_knowledge=true、reply 留空、加 search_query；不回→need_reply=false、decision="silent"。
+改法：查知识库→need_knowledge=true、reply 留空、加 search_queries；不回→need_reply=false、decision="silent"。
+search_queries 是字符串数组：一条消息问了几件事就拆成几条，每条只查一件事、把「这个/那款」补全成具体款名款号，最多 3 条。
 reply 只写要发出去的话：不带时间日期、方括号前缀、不自报身份。不允许输出 escalate。"""
 
 # 标记本次真正要回复的那条消息，避免模型把历史里的旧诉求当成当前要处理的内容
@@ -47,6 +49,7 @@ def build_system_prompt(
     escalation_enabled: bool = True,
     retrieval_done: bool = False,
     knowledge_enabled: bool = True,
+    eval_feedback: str = "",
 ) -> str:
     current = now or time.strftime("%m月%d日 %H:%M")
     config = cfg or {}
@@ -106,5 +109,12 @@ def build_system_prompt(
     if episode_block:
         sections.append(episode_block)
     sections.append(knowledge_block)
+    feedback_text = (eval_feedback or "").strip()
+    if feedback_text:
+        sections.append(
+            "【上一轮质检未通过，这次必须修正】\n"
+            f"{feedback_text}\n"
+            "只改被指出的问题，其他规则不变；仍然拿不到依据就走转老板，不要硬编。"
+        )
     sections.append(DECISION_FORMAT if escalation_enabled else DECISION_FORMAT_NO_ESCALATE)
     return "\n\n".join(sections)

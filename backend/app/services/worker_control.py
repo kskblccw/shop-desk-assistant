@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import ROOT_DIR, get_settings
 from app.core.logging import get_logger
+from app.core.security import get_access_token
 from app.db import repositories as repo
 
 log = get_logger("worker_control")
@@ -133,6 +134,27 @@ async def status(db: AsyncSession) -> dict:
     }
 
 
+def _spawn(python: str, script: Path, log_path: Path, env: dict) -> subprocess.Popen:
+    """同步启动子进程；由调用方放进线程池，避免阻塞事件循环。"""
+    log_file = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+    try:
+        log_file.write(
+            f"\n===== {datetime.now().isoformat(timespec='seconds')} 控制台启动 worker =====\n"
+        )
+        log_file.flush()
+        return subprocess.Popen(
+            [python, str(script)],
+            cwd=str(ROOT_DIR),
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
+        )
+    finally:
+        log_file.close()
+
+
 async def start(db: AsyncSession) -> dict:
     current = await status(db)
     if current["running"]:
@@ -148,34 +170,20 @@ async def start(db: AsyncSession) -> dict:
 
     log_path = Path(current["log_path"])
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_file = open(log_path, "a", encoding="utf-8", buffering=1)  # noqa: SIM115 - 交给子进程持有
-    log_file.write(f"\n===== {datetime.now().isoformat(timespec='seconds')} 控制台启动 worker =====\n")
-    log_file.flush()
 
     env = os.environ.copy()
     env.setdefault("ATTENDANT_BACKEND", "http://127.0.0.1:8787")
-    env.setdefault("ATTENDANT_TIMEOUT", "40")
+    env.setdefault("ATTENDANT_TIMEOUT", str(get_settings().worker_timeout_seconds))
+    env.setdefault("ATTENDANT_TOKEN", get_access_token())
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
 
     try:
-        process = subprocess.Popen(
-            [str(current["python"]), str(current["script"])],
-            cwd=str(ROOT_DIR),
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            creationflags=_CREATE_NO_WINDOW | _CREATE_NEW_PROCESS_GROUP,
+        process = await asyncio.to_thread(
+            _spawn, str(current["python"]), Path(current["script"]), log_path, env
         )
     except OSError as exc:
-        log_file.close()
         raise WorkerControlError(f"启动失败：{exc}") from exc
-    finally:
-        try:
-            log_file.close()
-        except Exception:  # noqa: BLE001
-            pass
 
     await repo.set_kv(
         db,
@@ -203,7 +211,8 @@ async def stop(db: AsyncSession) -> dict:
         await repo.set_kv(db, KV_KEY, {})
         return {"running": False, "message": "微信助手未在运行"}
     try:
-        subprocess.run(
+        await asyncio.to_thread(
+            subprocess.run,
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True,
             creationflags=_CREATE_NO_WINDOW,

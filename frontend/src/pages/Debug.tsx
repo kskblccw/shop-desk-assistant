@@ -13,6 +13,13 @@ type Preview = {
   reason?: string;
   confidence?: number | null;
   knowledge: SearchHit[];
+  steps?: { step: string; detail: string }[];
+  evaluation?: {
+    passed: boolean;
+    score: number;
+    issues: string[];
+    suggestion: string;
+  } | null;
 };
 
 export default function Debug() {
@@ -64,7 +71,7 @@ export default function Debug() {
       <Card className="card-pad">
         <SectionTitle
           title="模拟对话"
-          desc="走真实的知识库检索与提示词，但不会发微信、不会转本人、不写会话记录"
+          desc="复刻线上链路（门禁 → 决策 → 按需检索 → 质检 → 重写），但不发微信、不转本人、不写会话记录"
         />
         <div className="space-y-3">
           <div>
@@ -93,8 +100,20 @@ export default function Debug() {
             ) : (
               <>
                 <div className="flex items-center gap-2">
-                  <Badge tone={result.decision === "answer" ? "green" : "amber"}>
-                    {result.decision === "answer" ? "会直接回复" : "不会回复，转本人"}
+                  <Badge
+                    tone={
+                      result.decision === "answer"
+                        ? "green"
+                        : result.decision === "silent"
+                        ? "slate"
+                        : "amber"
+                    }
+                  >
+                    {result.decision === "answer"
+                      ? "会直接回复"
+                      : result.decision === "silent"
+                      ? "不会回复（静默）"
+                      : "不会回复，转本人"}
                   </Badge>
                   {typeof result.confidence === "number" ? (
                     <span className="text-[11px] text-slate-400">
@@ -108,6 +127,27 @@ export default function Debug() {
                   </div>
                 ) : null}
                 <p className="text-xs text-slate-500">判断依据：{result.reason || "—"}</p>
+
+                {result.steps && result.steps.length > 0 ? (
+                  <div>
+                    <p className="mb-1.5 text-xs font-medium text-slate-500">
+                      决策轨迹（{result.steps.length} 步）
+                    </p>
+                    <div className="space-y-1.5 rounded-xl bg-slate-50 p-3">
+                      {result.steps.map((item, index) => (
+                        <div key={index} className="flex gap-2 text-[11px] leading-relaxed">
+                          <span className="shrink-0 font-mono text-slate-400">
+                            {index + 1}.
+                          </span>
+                          <span className="shrink-0 font-medium text-slate-600">
+                            {item.step}
+                          </span>
+                          <span className="text-slate-500">{item.detail}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
               </>
             )}
 

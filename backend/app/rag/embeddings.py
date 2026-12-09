@@ -5,12 +5,31 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
 
 log = get_logger("embeddings")
+
+_HEALTH = {"consecutive_failures": 0, "last_error": ""}
+
+
+def health() -> dict:
+    """向量服务近期健康度：失败时检索会静默退成纯关键词，需要让控制台看得到。"""
+    return dict(_HEALTH)
+
+
+def _record_failure(message: str) -> None:
+    _HEALTH["consecutive_failures"] = int(_HEALTH["consecutive_failures"]) + 1
+    _HEALTH["last_error"] = str(message)[:300]
+
+
+def _record_success() -> None:
+    _HEALTH["consecutive_failures"] = 0
+    _HEALTH["last_error"] = ""
 
 DASHSCOPE_EMBEDDING_URL = (
     "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding"
@@ -96,13 +115,24 @@ async def embed_documents(texts: list[str]) -> list[list[float]]:
     provider, url, key, model = _resolve()
     if not url:
         return []
-    try:
-        if provider == "dashscope":
-            return await _embed_dashscope(url, key, model, texts)
-        return await _embed_openai(url, key, model, texts)
-    except Exception as exc:  # noqa: BLE001 - 外部服务失败必须降级
-        log.warning("embedding_failed_fallback_bm25: %s", exc)
-        return []
+    # 向量服务偶发超时或限流：退避后再试一次。失败会让切片只能靠关键词召回，
+    # 入库时失败的由 maintenance 定时补算，这里先尽量当场成功。
+    for attempt in range(2):
+        try:
+            if provider == "dashscope":
+                vectors = await _embed_dashscope(url, key, model, texts)
+            else:
+                vectors = await _embed_openai(url, key, model, texts)
+            _record_success()
+            return vectors
+        except Exception as exc:  # noqa: BLE001 - 外部服务失败必须降级
+            if attempt == 0:
+                log.warning("embedding_retry err=%s", exc)
+                await asyncio.sleep(1.5)
+                continue
+            _record_failure(str(exc))
+            log.warning("embedding_failed_fallback_bm25: %s", exc)
+    return []
 
 
 async def embed_query(text: str) -> list[float]:

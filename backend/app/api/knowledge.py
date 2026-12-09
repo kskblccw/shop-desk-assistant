@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import repositories as repo
 from app.db.session import get_db
 from app.rag import indexer, retriever
-from app.schemas import SearchIn, TextDocIn, ToggleIn
+from app.schemas import DocumentUpdateIn, SearchIn, TextDocIn, ToggleIn
 from app.services import accounts, watcher
 
 router = APIRouter(prefix="/knowledge", tags=["knowledge"])
@@ -128,6 +128,24 @@ async def get_document(document_id: str, db: AsyncSession = Depends(get_db)) -> 
     if document is None:
         raise HTTPException(status_code=404, detail="文档不存在")
     return {"document": {**_doc_view(document), "content": document.content}}
+
+
+@router.put("/documents/{document_id}")
+async def update_document(
+    document_id: str, payload: DocumentUpdateIn, db: AsyncSession = Depends(get_db)
+) -> dict:
+    account = await accounts.active_account(db)
+    document, message = await indexer.update_document(
+        db,
+        document_id,
+        account_id=account.id,
+        title=payload.title,
+        content=payload.content,
+    )
+    if document is None:
+        code = 404 if message == "文档不存在" else 400
+        raise HTTPException(status_code=code, detail=message)
+    return {"document": _doc_view(document), "message": message or "已保存并重新索引"}
 
 
 @router.patch("/documents/{document_id}")

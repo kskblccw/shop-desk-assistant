@@ -32,11 +32,12 @@ ESCALATE_PATTERNS = [
     r"叫(你)?老板",
     r"找(你)?主人",
     r"你主人呢",
-    r"电话(联系|多少|号码)",
+    # 只认「你的/老板的电话」这类明确索取，避免「你们电话多少」这种问店铺号码的误伤
+    r"(你|您|老板|本人)(的)?(电话|手机号?|微信号?)",
+    r"(留|发|给)(个|一下)?(电话|手机号)",
+    r"电话(联系|沟通|说)",
     r"打你电话",
-    r"语音通话",
-    r"视频通话",
-    r"方便的话.{0,6}电话",
+    r"(语音|视频)通话",
 ]
 _ESCALATE_RE = re.compile("|".join(ESCALATE_PATTERNS))
 
@@ -90,6 +91,14 @@ async def guard_node(state: dict) -> dict:
         log.info("manual_escalation_ignored contact=%s keyword=%s", contact, keyword)
         return {"skip": False}
 
+    # 预演只走流程，不产生通知、拉黑等副作用
+    if ctx.get("dry_run"):
+        return {
+            "skip": True,
+            "decision": "escalate",
+            "reason": f"对方要求找本人（{keyword}）",
+            "confidence": 1.0,
+        }
     await escalation_service.trigger(
         db,
         account_id=ctx["account_id"],

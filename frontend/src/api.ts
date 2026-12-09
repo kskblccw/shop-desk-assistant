@@ -1,5 +1,6 @@
 import type {
   Conversation,
+  ConversationEpisode,
   ConversationMemory,
   Document,
   Escalation,
@@ -11,12 +12,40 @@ import type {
 } from "./types";
 
 const BASE = "/api";
+const TOKEN_KEY = "attendant_token";
+
+export function getToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setToken(value: string): void {
+  try {
+    if (value) localStorage.setItem(TOKEN_KEY, value);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* 隐私模式下 localStorage 不可用，忽略即可 */
+  }
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (!(init?.body instanceof FormData)) headers["Content-Type"] = "application/json";
+  const token = getToken();
+  if (token) headers["X-Auth-Token"] = token;
+
   const response = await fetch(`${BASE}${path}`, {
-    headers: init?.body instanceof FormData ? undefined : { "Content-Type": "application/json" },
     ...init,
+    headers: { ...headers, ...((init?.headers as Record<string, string>) || {}) },
   });
+  if (response.status === 401) {
+    setToken("");
+    window.dispatchEvent(new Event("attendant:unauthorized"));
+    throw new Error("访问口令无效或已失效，请重新输入");
+  }
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
     try {
@@ -76,6 +105,11 @@ export const api = {
       body: form,
     });
   },
+  updateDocument: (id: string, title: string, content: string) =>
+    request<{ document: Document; message: string }>(`/knowledge/documents/${id}`, {
+      method: "PUT",
+      body: JSON.stringify({ title, content }),
+    }),
   toggleDocument: (id: string, enabled: boolean) =>
     request<{ document: Document }>(`/knowledge/documents/${id}`, {
       method: "PATCH",
@@ -93,9 +127,21 @@ export const api = {
 
   conversations: () => request<{ items: Conversation[] }>("/conversations"),
   messages: (id: string) =>
-    request<{ conversation: Conversation; memory: ConversationMemory; messages: Message[] }>(
-      `/conversations/${id}/messages`
+    request<{
+      conversation: Conversation;
+      memory: ConversationMemory;
+      episodes: ConversationEpisode[];
+      messages: Message[];
+    }>(`/conversations/${id}/messages`),
+  updateMemory: (id: string, summary: string) =>
+    request<{ ok: boolean; summary: string; updated_at: string | null }>(
+      `/conversations/${id}/memory`,
+      { method: "PUT", body: JSON.stringify({ summary }) }
     ),
+  deleteEpisode: (id: string, episodeId: number) =>
+    request<{ ok: boolean }>(`/conversations/${id}/episodes/${episodeId}`, {
+      method: "DELETE",
+    }),
   setAutoReply: (id: string, auto_reply: boolean) =>
     request<{ id: string; auto_reply: boolean }>(`/conversations/${id}`, {
       method: "PATCH",
@@ -146,6 +192,13 @@ export const api = {
       reason?: string;
       confidence?: number | null;
       knowledge: SearchHit[];
+      steps?: { step: string; detail: string }[];
+      evaluation?: {
+        passed: boolean;
+        score: number;
+        issues: string[];
+        suggestion: string;
+      } | null;
     }>("/wechat/preview", {
       method: "POST",
       body: JSON.stringify({ contact, text, images: [] }),

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.observability import tracing_enabled
 from app.db.session import get_db
 from app.schemas import WechatConfigIn
 from app.services import account_config, accounts, clawbot, llm, notifier, wechat_config
@@ -49,13 +50,16 @@ async def runtime(db: AsyncSession = Depends(get_db)) -> dict:
         "wechat_config": str(settings.wechat_config_file),
         "watch_dirs": [str(path) for path in settings.watch_dirs],
         "history_window": settings.history_window,
-        "escalate_min_confidence": wechat_config.escalation_threshold(cfg),
         "rag_top_k": settings.rag_top_k,
+        "llm_timeout_seconds": settings.llm_timeout_seconds,
+        "agent_budget_seconds": settings.agent_budget_seconds,
+        "message_retention_days": settings.message_retention_days,
         "account": {"id": account.id, "name": account.name, "wechat_id": account.wechat_id},
         "blacklist": wechat_config.blacklist(cfg),
         "worker": {
             "python": settings.worker_python,
             "script": settings.worker_script,
+            "timeout_seconds": settings.worker_timeout_seconds,
         },
         "maintenance": {
             "interval_minutes": settings.maintenance_interval_minutes,
@@ -64,6 +68,11 @@ async def runtime(db: AsyncSession = Depends(get_db)) -> dict:
             "ingest_event_days": settings.ingest_event_retention_days,
         },
         "clawbot": await clawbot.snapshot(),
+        "observability": {
+            "langsmith_enabled": tracing_enabled(),
+            "langsmith_project": settings.langsmith_project,
+            "langsmith_include_contact": settings.langsmith_include_contact,
+        },
     }
 
 

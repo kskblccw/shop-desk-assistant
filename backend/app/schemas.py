@@ -32,6 +32,11 @@ class TextDocIn(BaseModel):
     content: str = Field(min_length=1)
 
 
+class DocumentUpdateIn(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1)
+
+
 class SearchIn(BaseModel):
     query: str = Field(min_length=1)
     top_k: int = Field(default=4, ge=1, le=20)
@@ -43,6 +48,10 @@ class ToggleIn(BaseModel):
 
 class AutoReplyIn(BaseModel):
     auto_reply: bool
+
+
+class MemoryUpdateIn(BaseModel):
+    summary: str = ""
 
 
 class ResolveIn(BaseModel):

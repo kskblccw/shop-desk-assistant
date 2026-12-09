@@ -58,6 +58,11 @@ def split_text(text: str, chunk_size: int = 420, overlap: int = 60) -> list[str]
                 continue
             if buffer:
                 units.append(buffer.strip())
+            # 单句本身超过 chunk_size（无标点的长表格行、URL 串等）时硬切，
+            # 否则这一块会远超上限，检索时挤掉其它片段
+            while len(sentence) > chunk_size:
+                units.append(sentence[:chunk_size])
+                sentence = sentence[chunk_size:]
             buffer = sentence
         if buffer.strip():
             units.append(buffer.strip())

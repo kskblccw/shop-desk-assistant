@@ -259,8 +259,8 @@ def load_config():
         "ai_engine": "openai_api",
         "openai_api": {
             "api_key": "",
-            "api_base": "https://api.xiaomimimo.com/v1",
-            "model": "mimo-v2.6-flash",
+            "api_base": "https://api.deepseek.com",
+            "model": "deepseek-chat",
             "temperature": 0.7
         },
         "system_prompt": "你现在是微信账号的主人（真实本人）。请以我（主人本人）的第一人称、自然口语、亲切随和的日常语气直接回复微信好友的消息。就像我本人在用手机打字聊天一样自然。严禁透露任何AI、机器人或助理身份，严禁使用客套机械的客服腔，严禁输出任何解释或markdown格式，直接输出我回复的那句话。",
@@ -626,7 +626,7 @@ def get_wechat_hwnd():
 
 def grab_wechat_window(hwnd):
     """
-    开发版后台静默离屏抓图引擎（PrintWindow / DWM）：
+    后台静默离屏抓图引擎（PrintWindow / DWM）：
     无论微信被其他窗口覆盖压在底层还是处于离屏隐形状态，都能静默抓取微信自身的 100% 真实画面！
     """
     try:
@@ -808,7 +808,7 @@ def post_click_client_point(hwnd, client_x, client_y):
         pass
 
 def click_screen_point(x, y):
-    """开发版兼容保留函数"""
+    """兼容保留函数"""
     pass
 
 # =============================================================================
@@ -1157,10 +1157,10 @@ def generate_ai_reply(sender, message_content, images=None):
                 log(f"⚠️ [知识库检索异常，已降级为常规回复] {e}")
 
     oa = cfg.get("openai_api") or {}
-    api_base = str(cfg.get("api_url") or oa.get("api_base") or "https://api.xiaomimimo.com/v1").strip().rstrip("/")
+    api_base = str(cfg.get("api_url") or oa.get("api_base") or "https://api.deepseek.com").strip().rstrip("/")
     url = api_base if api_base.endswith("/chat/completions") else f"{api_base}/chat/completions"
     key = cfg.get("api_key") or oa.get("api_key") or ""
-    model = cfg.get("api_model") or oa.get("model") or "mimo-v2.6-flash"
+    model = cfg.get("api_model") or oa.get("model") or "deepseek-chat"
     temperature = cfg_float(oa, "temperature", 0.7)
     
     if not key or not url:
@@ -1493,7 +1493,7 @@ def scan_and_reply_wechat(hwnd):
 
     img_wechat, rect, scale = grab_wechat_window(hwnd)
     if (not img_wechat) or img_wechat.size[0] <= 100 or img_wechat.size[1] <= 100:
-        # 非前台常驻模式 = 原版"抢焦点模式"：微信最小化时先静默还原窗口，再重新抓图
+        # 非前台常驻模式 = 抢焦点模式：微信最小化时先静默还原窗口，再重新抓图
         if not cfg.get("foreground_only", True) and restore_minimized_window(hwnd):
             img_wechat, rect, scale = grab_wechat_window(hwnd)
 

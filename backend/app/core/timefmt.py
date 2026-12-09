@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 DEFAULT_FMT = "%Y-%m-%d %H:%M"
 SHORT_FMT = "%m-%d %H:%M"
@@ -13,5 +13,5 @@ def local_time(value: datetime | None, fmt: str = DEFAULT_FMT) -> str:
     if value is None:
         return ""
     if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
+        value = value.replace(tzinfo=UTC)
     return value.astimezone().strftime(fmt)
