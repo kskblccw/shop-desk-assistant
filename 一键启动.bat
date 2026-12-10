@@ -13,6 +13,8 @@ if not errorlevel 1 (
 )
 
 rem ── 2. 启动后端控制台，并等待健康检查通过 ────────────────────────────────────
+rem 让「启动控制台」不要自己开浏览器，否则会先弹出一个打不开的空白页
+set "ATTENDANT_NO_BROWSER=1"
 start "AI控制台" cmd /k "%~dp0启动控制台.bat"
 echo 正在等待控制台就绪...
 powershell -NoProfile -Command "$ok=$false; for($i=0; $i -lt 40; $i++){ try { $r=Invoke-RestMethod -Uri '%URL%/api/health' -TimeoutSec 2; if($r.ok){ $ok=$true; break } } catch {}; Start-Sleep -Milliseconds 800 }; if($ok){ exit 0 } else { exit 1 }"
