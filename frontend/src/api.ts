@@ -12,40 +12,15 @@ import type {
 } from "./types";
 
 const BASE = "/api";
-const TOKEN_KEY = "attendant_token";
-
-export function getToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_KEY) || "";
-  } catch {
-    return "";
-  }
-}
-
-export function setToken(value: string): void {
-  try {
-    if (value) localStorage.setItem(TOKEN_KEY, value);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    /* 隐私模式下 localStorage 不可用，忽略即可 */
-  }
-}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {};
   if (!(init?.body instanceof FormData)) headers["Content-Type"] = "application/json";
-  const token = getToken();
-  if (token) headers["X-Auth-Token"] = token;
 
   const response = await fetch(`${BASE}${path}`, {
     ...init,
     headers: { ...headers, ...((init?.headers as Record<string, string>) || {}) },
   });
-  if (response.status === 401) {
-    setToken("");
-    window.dispatchEvent(new Event("attendant:unauthorized"));
-    throw new Error("访问口令无效或已失效，请重新输入");
-  }
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
     try {

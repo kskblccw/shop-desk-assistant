@@ -1,4 +1,4 @@
-"""接口鉴权：缺少口令、错误口令、正确口令与免鉴权路径。"""
+"""接口测试：健康检查、知识库读写、向量降级与账号删除。"""
 
 from __future__ import annotations
 
@@ -13,31 +13,8 @@ async def _no_sleep(_seconds):
     return None
 
 
-async def test_api_requires_token(raw_client):
-    response = await raw_client.get("/api/status")
-    assert response.status_code == 401
-    assert response.json()["code"] == "unauthorized"
-
-
-async def test_wrong_token_rejected(raw_client):
-    response = await raw_client.get("/api/status", headers={"X-Auth-Token": "bad-token"})
-    assert response.status_code == 401
-
-
-async def test_valid_header_token_accepted(raw_client):
-    response = await raw_client.get("/api/status", headers={"X-Auth-Token": "test-token"})
-    assert response.status_code == 200
-
-
-async def test_bearer_token_accepted(raw_client):
-    response = await raw_client.get(
-        "/api/status", headers={"Authorization": "Bearer test-token"}
-    )
-    assert response.status_code == 200
-
-
-async def test_health_is_public(raw_client):
-    assert (await raw_client.get("/api/health")).status_code == 200
+async def test_health_is_public(client):
+    assert (await client.get("/api/health")).status_code == 200
 
 
 @pytest.fixture
@@ -177,23 +154,3 @@ async def test_delete_account_removes_episodes_and_acks(db, monkeypatch):
 
     assert (await db.scalars(select(ConversationEpisode))).all() == []
     assert (await db.scalars(select(MessageAck))).all() == []
-
-
-def test_auto_generated_token_is_persisted(tmp_path, monkeypatch):
-    monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("ACCESS_TOKEN", "")
-    monkeypatch.setenv("DATABASE_URL", "")
-    monkeypatch.setenv("WECHAT_CONFIG_PATH", str(tmp_path / "wechat_config.json"))
-
-    from app.core import config, security
-
-    config.get_settings.cache_clear()
-    security.reset_cache()
-    try:
-        token = security.get_access_token()
-        assert len(token) >= 20
-        assert (tmp_path / "access_token.txt").read_text(encoding="utf-8").strip() == token
-        assert security.get_access_token() == token
-    finally:
-        security.reset_cache()
-        config.get_settings.cache_clear()

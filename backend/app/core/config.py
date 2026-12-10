@@ -27,9 +27,6 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8787
 
-    # 控制台访问口令：留空时首次启动自动生成并写入 data/access_token.txt
-    access_token: str = ""
-
     data_dir: str = ""
     database_url: str = ""
     wechat_config_path: str = ""

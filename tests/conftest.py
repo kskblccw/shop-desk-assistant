@@ -22,17 +22,14 @@ def settings(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setenv("WECHAT_CONFIG_PATH", str(tmp_path / "wechat_config.json"))
-    monkeypatch.setenv("ACCESS_TOKEN", "test-token")
     monkeypatch.setenv("CLAWBOT_ENABLED", "false")
     monkeypatch.setenv("KB_WATCH_DIRS", str(tmp_path / "inbox"))
 
-    from app.core import config, security
+    from app.core import config
 
     config.get_settings.cache_clear()
-    security.reset_cache()
     yield config.get_settings()
     config.get_settings.cache_clear()
-    security.reset_cache()
 
 
 @pytest.fixture
@@ -48,18 +45,11 @@ async def db(settings):
 
 
 @pytest.fixture
-async def raw_client(db):
-    """不带访问口令的 HTTP 客户端（走 ASGI，不启动 lifespan）。"""
+async def client(db):
+    """走 ASGI 的 HTTP 客户端（不启动 lifespan）。"""
     import httpx
     from app.main import app
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        yield client
-
-
-@pytest.fixture
-async def client(raw_client):
-    """带正确访问口令的 HTTP 客户端。"""
-    raw_client.headers["X-Auth-Token"] = "test-token"
-    yield raw_client
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http_client:
+        yield http_client

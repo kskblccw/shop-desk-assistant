@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import ROOT_DIR, get_settings
 from app.core.logging import get_logger
-from app.core.security import get_access_token
 from app.db import repositories as repo
 
 log = get_logger("worker_control")
@@ -174,7 +173,6 @@ async def start(db: AsyncSession) -> dict:
     env = os.environ.copy()
     env.setdefault("ATTENDANT_BACKEND", "http://127.0.0.1:8787")
     env.setdefault("ATTENDANT_TIMEOUT", str(get_settings().worker_timeout_seconds))
-    env.setdefault("ATTENDANT_TOKEN", get_access_token())
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
 

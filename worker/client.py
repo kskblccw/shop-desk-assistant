@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import time
-from pathlib import Path
 
 import requests
 
@@ -17,36 +16,8 @@ BACKEND_URL = os.environ.get("ATTENDANT_BACKEND", "http://127.0.0.1:8787").rstri
 TIMEOUT = float(os.environ.get("ATTENDANT_TIMEOUT", "100"))
 
 
-def _read_token() -> str:
-    """访问口令：优先取控制台注入的环境变量，其次读 data/access_token.txt。"""
-    token = (os.environ.get("ATTENDANT_TOKEN") or "").strip()
-    if token:
-        return token
-    candidates = [Path(__file__).resolve().parents[1], Path.cwd()]
-    for base in candidates:
-        path = base / "data" / "access_token.txt"
-        try:
-            value = path.read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        if value:
-            return value
-    return ""
-
-
-TOKEN = _read_token()
-
-
-def _headers() -> dict:
-    return {"X-Auth-Token": TOKEN} if TOKEN else {}
-
-
 def _log(message: str) -> None:
     print(f"[worker] {message}", flush=True)
-
-
-if not TOKEN:
-    _log("未找到访问口令（data/access_token.txt），后端若已启用鉴权将全部静默")
 
 
 def ask_reply(contact: str, text: str, images: list[dict] | None = None) -> dict:
@@ -69,7 +40,6 @@ def ask_reply(contact: str, text: str, images: list[dict] | None = None) -> dict
             response = requests.post(
                 f"{BACKEND_URL}/api/wechat/reply",
                 json=payload,
-                headers=_headers(),
                 timeout=(5, TIMEOUT),
             )
             response.raise_for_status()
@@ -94,7 +64,6 @@ def heartbeat(payload: dict) -> None:
         requests.post(
             f"{BACKEND_URL}/api/wechat/heartbeat",
             json=payload,
-            headers=_headers(),
             timeout=5,
         )
     except Exception:  # noqa: BLE001 - 心跳失败不影响主循环
